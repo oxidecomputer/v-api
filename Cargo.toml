@@ -69,7 +69,7 @@ serde_json = "1"
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.1"
 slog = "2.8.2"
-steno = { git = "https://github.com/oxidecomputer/steno" }
+steno = { git = "https://github.com/oxidecomputer/steno", rev = "3edd818157b4c388d852931c2c6748dbfd24fb0e" }
 syn = "3"
 tabwriter = "1.4.1"
 tap = "1.0.1"
