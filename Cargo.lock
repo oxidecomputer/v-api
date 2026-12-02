@@ -4086,14 +4086,14 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "steno"
-version = "0.4.2-dev"
-source = "git+https://github.com/oxidecomputer/steno#b47f830210ed26b9b0bc0aa03f5ba1708333c30c"
+version = "0.5.0"
+source = "git+https://github.com/oxidecomputer/steno?rev=3edd818157b4c388d852931c2c6748dbfd24fb0e#3edd818157b4c388d852931c2c6748dbfd24fb0e"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
  "futures",
- "lazy_static",
+ "newtype-uuid",
  "newtype_derive",
  "petgraph",
  "schemars 0.8.22",
@@ -4102,7 +4102,6 @@ dependencies = [
  "slog",
  "thiserror 2.0.20",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -4231,7 +4230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
