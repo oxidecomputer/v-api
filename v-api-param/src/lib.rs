@@ -8,8 +8,10 @@
 //! inline value or a file path, allowing parameters to be stored outside of
 //! configuration files.
 //!
-//! - [`StringParam`] resolves to a [`SecretString`], reading the raw file
+//! - [`StringParam`] resolves to a plain `String`, reading the raw file
 //!   contents when a path is given.
+//! - [`SecretParam`] works like [`StringParam`] but resolves to a
+//!   [`SecretString`]. Use it for sensitive values such as keys and secrets.
 //! - [`SerializedParam`] resolves to an arbitrary `T`, deserializing the file
 //!   contents using a [`ParamFormat`] marker (for example [`Json`] or
 //!   [`Toml`]). This is useful when the file contents are themselves a
@@ -53,6 +55,7 @@ pub enum ParamResolutionError {
 }
 
 /// A param string that can be specified either inline or as a path to a file.
+/// Use [`SecretParam`] instead when the value is sensitive.
 ///
 /// When deserialized from TOML/JSON, accepts either:
 /// - A plain string: `"my-param"`
@@ -61,7 +64,7 @@ pub enum ParamResolutionError {
 #[serde(untagged)]
 pub enum StringParam {
     /// Param value specified directly inline
-    Inline(SecretString),
+    Inline(String),
     /// Path to a file containing the param
     FromPath { path: PathBuf },
 }
@@ -70,29 +73,67 @@ impl StringParam {
     /// Resolves the param value, reading from file if necessary.
     ///
     /// For inline values, returns the value directly.
-    /// For path-based values, reads the file contents and trims trailing whitespace.
-    pub fn resolve(&self, base: Option<&Path>) -> Result<SecretString, ParamResolutionError> {
+    /// For path-based values, reads the file contents and trims trailing
+    /// whitespace.
+    pub fn resolve(&self, base: Option<&Path>) -> Result<String, ParamResolutionError> {
         match self {
             StringParam::Inline(value) => Ok(value.clone()),
-            StringParam::FromPath { path } => {
-                let path = resolve_path(base, path);
-                let content = read_to_string(&path)?;
-                // Trim trailing whitespace/newlines that are common in param files
-                Ok(content.trim_end().to_string().into())
-            }
+            StringParam::FromPath { path } => read_param_file(base, path),
         }
     }
 }
 
 impl Default for StringParam {
     fn default() -> Self {
-        StringParam::Inline(SecretString::default())
+        StringParam::Inline(String::default())
     }
 }
 
 impl From<String> for StringParam {
     fn from(value: String) -> Self {
-        StringParam::Inline(value.into())
+        StringParam::Inline(value)
+    }
+}
+
+/// A sensitive param string that can be specified either inline or as a path
+/// to a file. The value is held and returned as a [`SecretString`] so that it
+/// is redacted from debug output.
+///
+/// When deserialized from TOML/JSON, accepts either:
+/// - A plain string: `"my-secret"`
+/// - An object with path: `{ path = "/path/to/secret" }`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum SecretParam {
+    /// Secret value specified directly inline
+    Inline(SecretString),
+    /// Path to a file containing the secret
+    FromPath { path: PathBuf },
+}
+
+impl SecretParam {
+    /// Resolves the secret value, reading from file if necessary.
+    ///
+    /// For inline values, returns the value directly.
+    /// For path-based values, reads the file contents and trims trailing
+    /// whitespace.
+    pub fn resolve(&self, base: Option<&Path>) -> Result<SecretString, ParamResolutionError> {
+        match self {
+            SecretParam::Inline(value) => Ok(value.clone()),
+            SecretParam::FromPath { path } => read_param_file(base, path).map(SecretString::from),
+        }
+    }
+}
+
+impl Default for SecretParam {
+    fn default() -> Self {
+        SecretParam::Inline(SecretString::default())
+    }
+}
+
+impl From<String> for SecretParam {
+    fn from(value: String) -> Self {
+        SecretParam::Inline(value.into())
     }
 }
 
@@ -304,6 +345,12 @@ fn resolve_path(base: Option<&Path>, path: &Path) -> PathBuf {
     }
 }
 
+/// Reads a param file and trims the trailing whitespace and newlines that
+/// param files often end with.
+fn read_param_file(base: Option<&Path>, path: &Path) -> Result<String, ParamResolutionError> {
+    read_to_string(&resolve_path(base, path)).map(|content| content.trim_end().to_string())
+}
+
 fn read_to_string(path: &Path) -> Result<String, ParamResolutionError> {
     std::fs::read_to_string(path).map_err(|source| ParamResolutionError::FileRead {
         path: path.display().to_string(),
@@ -320,8 +367,8 @@ mod tests {
 
     #[test]
     fn test_inline_value() {
-        let param = StringParam::Inline("my-param".to_string().into());
-        assert_eq!(param.resolve(None).unwrap().expose_secret(), "my-param");
+        let param = StringParam::Inline("my-param".to_string());
+        assert_eq!(param.resolve(None).unwrap(), "my-param");
     }
 
     #[test]
@@ -332,7 +379,7 @@ mod tests {
         let param = StringParam::FromPath {
             path: file.path().to_path_buf(),
         };
-        assert_eq!(param.resolve(None).unwrap().expose_secret(), "file-param");
+        assert_eq!(param.resolve(None).unwrap(), "file-param");
     }
 
     #[test]
@@ -345,10 +392,7 @@ mod tests {
         };
         let base_path = std::env::temp_dir();
 
-        assert_eq!(
-            param.resolve(Some(&base_path)).unwrap().expose_secret(),
-            "file-param"
-        );
+        assert_eq!(param.resolve(Some(&base_path)).unwrap(), "file-param");
     }
 
     #[test]
@@ -360,7 +404,7 @@ mod tests {
         let param = StringParam::FromPath {
             path: file.path().to_path_buf(),
         };
-        assert_eq!(param.resolve(None).unwrap().expose_secret(), "file-param");
+        assert_eq!(param.resolve(None).unwrap(), "file-param");
     }
 
     #[test]
@@ -382,10 +426,7 @@ mod tests {
         }
 
         let config: Config = toml::from_str(toml).unwrap();
-        assert_eq!(
-            config.key.resolve(None).unwrap().expose_secret(),
-            "inline-value"
-        );
+        assert_eq!(config.key.resolve(None).unwrap(), "inline-value");
     }
 
     #[test]
@@ -401,10 +442,48 @@ mod tests {
         }
 
         let config: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(config.key.resolve(None).unwrap(), "path-value");
+    }
+
+    #[test]
+    fn test_secret_inline_value() {
+        let param = SecretParam::from("my-secret".to_string());
+        assert_eq!(param.resolve(None).unwrap().expose_secret(), "my-secret");
+    }
+
+    #[test]
+    fn test_secret_from_path_trims_trailing_whitespace() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "file-secret").unwrap();
+        writeln!(file).unwrap();
+
+        let param = SecretParam::FromPath {
+            path: file.path().to_path_buf(),
+        };
+        assert_eq!(param.resolve(None).unwrap().expose_secret(), "file-secret");
+    }
+
+    #[test]
+    fn test_secret_deserialize_inline() {
+        let toml = r#"key = "inline-secret""#;
+
+        #[derive(Deserialize)]
+        struct Config {
+            key: SecretParam,
+        }
+
+        let config: Config = toml::from_str(toml).unwrap();
         assert_eq!(
             config.key.resolve(None).unwrap().expose_secret(),
-            "path-value"
+            "inline-secret"
         );
+    }
+
+    /// An inline secret must not appear when the config holding it is debug printed
+    #[test]
+    fn test_secret_inline_value_is_redacted() {
+        let param = SecretParam::from("my-secret".to_string());
+        assert!(!format!("{:?}", param).contains("my-secret"));
     }
 
     #[test]

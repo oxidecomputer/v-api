@@ -23,7 +23,7 @@ use serde::{
 };
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use v_api_param::{ParamResolutionError, Raw, SerializedParam, StringParam};
+use v_api_param::{ParamResolutionError, Raw, SecretParam, SerializedParam, StringParam};
 use v_model::OAuthClientId;
 
 use crate::{
@@ -99,7 +99,7 @@ pub enum AsymmetricKey {
     },
     LocalSigner {
         kid: String,
-        private: StringParam,
+        private: SecretParam,
     },
     CkmsVerifier {
         kid: StringParam,
@@ -128,7 +128,7 @@ pub enum ResolvedAsymmetricKey {
     },
     LocalSigner {
         kid: String,
-        private: StringParam,
+        private: SecretParam,
     },
     CkmsVerifier {
         kid: String,
@@ -165,12 +165,12 @@ impl AsymmetricKey {
                 location,
                 project,
             } => ResolvedAsymmetricKey::CkmsVerifier {
-                kid: kid.resolve(base)?.expose_secret().to_string(),
+                kid: kid.resolve(base)?,
                 version,
-                key: key.resolve(base)?.expose_secret().to_string(),
-                keyring: keyring.resolve(base)?.expose_secret().to_string(),
-                location: location.resolve(base)?.expose_secret().to_string(),
-                project: project.resolve(base)?.expose_secret().to_string(),
+                key: key.resolve(base)?,
+                keyring: keyring.resolve(base)?,
+                location: location.resolve(base)?,
+                project: project.resolve(base)?,
             },
             Self::CkmsSigner {
                 kid,
@@ -180,12 +180,12 @@ impl AsymmetricKey {
                 location,
                 project,
             } => ResolvedAsymmetricKey::CkmsSigner {
-                kid: kid.resolve(base)?.expose_secret().to_string(),
+                kid: kid.resolve(base)?,
                 version,
-                key: key.resolve(base)?.expose_secret().to_string(),
-                keyring: keyring.resolve(base)?.expose_secret().to_string(),
-                location: location.resolve(base)?.expose_secret().to_string(),
-                project: project.resolve(base)?.expose_secret().to_string(),
+                key: key.resolve(base)?,
+                keyring: keyring.resolve(base)?,
+                location: location.resolve(base)?,
+                project: project.resolve(base)?,
             },
         })
     }
@@ -219,7 +219,7 @@ pub struct AuthnProviders {
 #[derive(Debug, Deserialize)]
 pub struct SendGridConfig {
     pub from: String,
-    pub key: StringParam,
+    pub key: SecretParam,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,7 +248,7 @@ pub struct OAuthDeviceConfig {
     #[partial(ResolvedOAuthDeviceConfig(retype = String))]
     pub remote_client_id: StringParam,
     #[partial(ResolvedOAuthDeviceConfig(retype = SecretString))]
-    pub remote_client_secret: StringParam,
+    pub remote_client_secret: SecretParam,
 }
 
 #[partial(ResolvedOAuthWebConfig)]
@@ -257,7 +257,7 @@ pub struct OAuthWebConfig {
     #[partial(ResolvedOAuthWebConfig(retype = String))]
     pub remote_client_id: StringParam,
     #[partial(ResolvedOAuthWebConfig(retype = SecretString))]
-    pub remote_client_secret: StringParam,
+    pub remote_client_secret: SecretParam,
 }
 
 #[partial(ResolvedOAuthWebProxyConfig)]
@@ -295,11 +295,7 @@ impl OAuthDeviceConfig {
         let remote_client_secret = self.remote_client_secret.resolve(base)?;
         Ok(ResolvedOAuthDeviceConfig {
             client_id: self.client_id.resolve(base)?,
-            remote_client_id: self
-                .remote_client_id
-                .resolve(base)?
-                .expose_secret()
-                .to_string(),
+            remote_client_id: self.remote_client_id.resolve(base)?,
             remote_client_secret,
         })
     }
@@ -311,11 +307,7 @@ impl OAuthWebConfig {
     ) -> Result<ResolvedOAuthWebConfig, ParamResolutionError> {
         let remote_client_secret = self.remote_client_secret.resolve(base)?;
         Ok(ResolvedOAuthWebConfig {
-            remote_client_id: self
-                .remote_client_id
-                .resolve(base)?
-                .expose_secret()
-                .to_string(),
+            remote_client_id: self.remote_client_id.resolve(base)?,
             remote_client_secret,
         })
     }
@@ -392,7 +384,7 @@ impl ResolvedAsymmetricKey {
     fn public_key(&self, path: Option<&Path>) -> Result<RsaPublicKey, SigningKeyError> {
         Ok(match self {
             Self::LocalVerifier { public, .. } => {
-                RsaPublicKey::from_public_key_pem(public.resolve(path)?.expose_secret())?
+                RsaPublicKey::from_public_key_pem(&public.resolve(path)?)?
             }
             Self::CkmsVerifier { .. } => {
                 let public_key = block_on(async {
