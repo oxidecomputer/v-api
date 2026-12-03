@@ -36,7 +36,7 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub use secrecy::SecretString;
+pub use secrecy::{self, ExposeSecret, SecretString};
 
 #[derive(Debug, Error)]
 pub enum ParamResolutionError {
