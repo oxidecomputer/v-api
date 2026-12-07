@@ -16,16 +16,16 @@ edition = "2024"
 version = "0.7.0"
 
 [workspace.dependencies]
-anyhow = "1.0"
-async-bb8-diesel = "0.3"
+anyhow = "1.0.105"
+async-bb8-diesel = "0.4.0"
 async-trait = "0.1.92"
 base64 = "0.23"
 bb8 = "0.9"
 chrono = "0.4"
-clap = { version = "4.6.7", features = ["derive", "string"] }
+clap = { version = "4.6.10", features = ["derive", "string"] }
 cookie = { version = "0.18.2" }
-crc32c = "0.6.8"
-diesel = { version = "2.4", features = ["postgres"] }
+crc32c = "0.6.9"
+diesel = { version = "2.4.1", features = ["postgres"] }
 diesel_migrations = { version = "2.4" }
 dropshot = "0.18"
 email_address = { version = "0.2.10", default-features = false }
@@ -33,15 +33,15 @@ futures = "0.3.34"
 google-cloudkms1 = { version = "7.0.0", default-features = false, features = ["yup-oauth2", "aws-lc-rs"] }
 heck = "0.5.0"
 hex = "0.4.3"
-http = "1"
+http = "1.6.0"
 http-body-util = "0.1.5"
-hyper = "1.11.1"
+hyper = "1.13.1"
 hyper-util = "0.1"
-jsonwebtoken = { version = "11.0", features = ["aws_lc_rs"] }
-metrics = "0.24.5"
+jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
+metrics = "0.25.1"
 # Only the http-listener feature. The default set also pulls in push-gateway, which brings
 # hyper-rustls and a TLS provider along with it for a mode we do not use.
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
 mockall = "0.15.0"
 newtype-uuid = { version = "1.4.0", features = ["schemars08", "serde", "v4"] }
 oauth2 = { version = "5.0.0", default-features = false }
@@ -50,24 +50,24 @@ opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-json", "reqwest-blocking-client", "logs", "trace", "internal-logs"] }
 opentelemetry-appender-tracing = "0.33"
-owo-colors = "4.4.0"
+owo-colors = "4.4.2"
 partial-struct = { git = "https://github.com/oxidecomputer/partial-struct" }
 proc-macro2 = "1"
-progenitor-client = "0.16.0"
+progenitor-client = "0.17.1"
 quote = "1"
 ratatui = "0.30"
-rand = "0.10.3"
+rand = "0.10.4"
 rand_core = "0.10.1"
-regex = "1.13.1"
+regex = "1.13.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 rsa = "0.10.0"
 schemars = { version = "0.8.22", features = ["url"] }
 secrecy = "0.10.3"
 semver = "1.0.28"
 serde = "1.0.229"
-serde_json = "1"
+serde_json = "1.0.157"
 serde_urlencoded = "0.7.1"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 slog = "2.8.2"
 steno = { git = "https://github.com/oxidecomputer/steno", rev = "3edd818157b4c388d852931c2c6748dbfd24fb0e" }
 syn = "3"
@@ -75,12 +75,12 @@ tabwriter = "1.4.1"
 tap = "1.0.1"
 tempfile = "3"
 thiserror = "2"
-tokio = "1.53.1"
-toml = "1"
+tokio = "1.54.1"
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34"
 tracing-subscriber = "0.3.23"
-url = "2.5.8"
-uuid = "1.26.1"
+url = "2.5.9"
+uuid = "1.29.3"
 valuable = "0.1.1"
 yup-oauth2 = { version = "12.1.2", default-features = false, features = ["hyper-rustls", "service-account", "aws-lc-rs"] }
