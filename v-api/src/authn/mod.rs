@@ -15,7 +15,7 @@ use rsa::sha2::{Digest, Sha256};
 use rsa::{
     pkcs1v15::Signature,
     pkcs1v15::{SigningKey, VerifyingKey},
-    signature::{RandomizedSigner, SignatureEncoding, Verifier as RsaVerifier},
+    signature::{SignatureEncoding, Signer as RsaSigner, Verifier as RsaVerifier},
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -243,8 +243,7 @@ impl Signer {
         match &self.key {
             SignerKey::Local(local) => {
                 tracing::trace!("Signing message");
-                let mut rng = rsa::rand_core::OsRng;
-                let signature = local.signing_key.sign_with_rng(&mut rng, message).to_vec();
+                let signature = local.signing_key.try_sign(message)?.to_vec();
 
                 Ok(signature)
             }

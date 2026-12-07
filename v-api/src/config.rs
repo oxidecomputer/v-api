@@ -11,7 +11,7 @@ use jsonwebtoken::jwk::{
 use newtype_uuid::TypedUuid;
 use partial_struct::partial;
 use rsa::{
-    RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey,
     pkcs1v15::{SigningKey, VerifyingKey},
     pkcs8::{DecodePrivateKey, DecodePublicKey},
     traits::PublicKeyParts,
@@ -340,7 +340,7 @@ impl ResolvedAsymmetricKey {
             match self {
                 Self::LocalSigner { private, .. } => {
                     let private_key =
-                        RsaPrivateKey::from_pkcs8_pem(private.resolve(path)?.expose_secret())
+                        PrivateKey::from_pkcs8_pem(private.resolve(path)?.expose_secret())
                             .map_err(SigningKeyError::InvalidPrivateKey)?;
                     let signing_key = SigningKey::new(private_key);
                     SignerKey::Local(LocalSigningKey::new(signing_key))
@@ -383,16 +383,16 @@ impl ResolvedAsymmetricKey {
             },
             algorithm: AlgorithmParameters::RSA(RSAKeyParameters {
                 key_type: RSAKeyType::RSA,
-                n: URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be()),
-                e: URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be()),
+                n: URL_SAFE_NO_PAD.encode(public_key.n().to_be_bytes_trimmed_vartime()),
+                e: URL_SAFE_NO_PAD.encode(public_key.e().to_be_bytes_trimmed_vartime()),
             }),
         })
     }
 
-    fn public_key(&self, path: Option<&Path>) -> Result<RsaPublicKey, SigningKeyError> {
+    fn public_key(&self, path: Option<&Path>) -> Result<PublicKey, SigningKeyError> {
         Ok(match self {
             Self::LocalVerifier { public, .. } => {
-                RsaPublicKey::from_public_key_pem(public.resolve(path)?.expose_secret())?
+                PublicKey::from_public_key_pem(public.resolve(path)?.expose_secret())?
             }
             Self::CkmsVerifier { .. } => {
                 let public_key = block_on(async {
@@ -416,7 +416,7 @@ impl ResolvedAsymmetricKey {
                     .pem
                     .ok_or(CloudKmsError::MissingPem)
                     .map_err(Box::new)?;
-                RsaPublicKey::from_public_key_pem(&pem)?
+                PublicKey::from_public_key_pem(&pem)?
             }
             _ => Err(SigningKeyError::KeyDoesNotSupportFunction)?,
         })
