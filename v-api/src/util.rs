@@ -267,7 +267,7 @@ pub mod tests {
     use dropshot::{HttpCodedResponse, HttpError};
     use http::StatusCode;
     use rsa::{
-        RsaPrivateKey, RsaPublicKey,
+        PrivateKey, PublicKey,
         pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
     };
 
@@ -289,10 +289,10 @@ pub mod tests {
     }
 
     pub fn mock_key(kid: &str) -> MockKey {
-        let mut rng = rsa::rand_core::OsRng;
+        let mut rng = rand::rng();
         let bits = 2048;
-        let priv_key = RsaPrivateKey::new(&mut rng, bits).expect("Failed to generate a key");
-        let pub_key = RsaPublicKey::from(&priv_key);
+        let priv_key = PrivateKey::new(&mut rng, bits).expect("Failed to generate a key");
+        let pub_key = PublicKey::from(&priv_key);
 
         MockKey {
             signer: ResolvedAsymmetricKey::LocalSigner {
