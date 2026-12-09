@@ -670,7 +670,8 @@ pub struct ApiUserProviderLinkPayload {
 /// associating the external identity with the user. This endpoint can only
 /// be called by the user themselves and cannot be performed on behalf of
 /// another user.
-#[instrument(skip(rqctx), err(Debug))]
+// body holds the raw link token
+#[instrument(skip(rqctx, body), err(Debug))]
 pub async fn link_provider_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
