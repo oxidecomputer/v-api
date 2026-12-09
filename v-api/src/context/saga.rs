@@ -11,7 +11,6 @@ use steno::{
     SagaResult, SagaType, SecClient, SecStore,
 };
 use thiserror::Error;
-use uuid::Uuid;
 use v_model::{
     permissions::Caller,
     saga::{
@@ -166,7 +165,7 @@ where
         if caller.can(&VPermission::ManageSagasAll.into()) {
             let sec = self.sec.clone();
             Ok(Box::pin(async move {
-                let saga_id = StenoId(Uuid::new_v4());
+                let saga_id = TypedUuid::new_v4();
 
                 // This returns a future that can be used to await the completion of the saga. We safely
                 // drop it here as the executor handles continual execution for the saga.
@@ -299,9 +298,10 @@ impl<T> std::fmt::Debug for SecStoreAdapter<T> {
 #[async_trait]
 impl<T> SecStore for SecStoreAdapter<T> {
     async fn saga_create(&self, create_params: SagaCreateParams) -> Result<(), anyhow::Error> {
-        let saga_id: TypedUuid<SagaId> = TypedUuid::from_untyped_uuid(create_params.id.0);
+        let saga_id: TypedUuid<SagaId> =
+            TypedUuid::from_untyped_uuid(create_params.id.into_untyped_uuid());
         let new_saga = NewSagaModel {
-            saga_id: create_params.id.0,
+            saga_id: create_params.id.into_untyped_uuid(),
             name: create_params.name.to_string(),
             dag: create_params.dag,
             state: create_params.state.into(),
@@ -351,7 +351,7 @@ impl<T> SecStore for SecStoreAdapter<T> {
             .unwrap_or(0);
 
         let new_event = NewSagaEventModel {
-            saga_id: saga_id.0,
+            saga_id: saga_id.into_untyped_uuid(),
             node_id,
             event_type: format!("{:?}", event.event_type),
             event_data,
@@ -367,7 +367,7 @@ impl<T> SecStore for SecStoreAdapter<T> {
     }
 
     async fn saga_update(&self, id: steno::SagaId, update: SagaCachedState) {
-        let saga_id: TypedUuid<SagaId> = TypedUuid::from_untyped_uuid(id.0);
+        let saga_id: TypedUuid<SagaId> = TypedUuid::from_untyped_uuid(id.into_untyped_uuid());
         if let Err(err) = SagaStore::update_state(&*self.storage, saga_id, update.into()).await {
             tracing::error!(
                 saga_id = %saga_id,

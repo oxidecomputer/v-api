@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::endpoints::login::UserInfo;
+use crate::{email::email_domain, endpoints::login::UserInfo};
 
 use super::{MapperRule, MappingGrants};
 
@@ -60,11 +60,7 @@ impl MapperRule for EmailDomainMapper {
 
     async fn matches(&self, user: &UserInfo) -> bool {
         user.verified_emails.iter().any(|email| {
-            let mut parts = email.split('@');
-            parts
-                .nth(1)
-                .map(|domain| domain == self.domain)
-                .unwrap_or(false)
+            email_domain(email).is_some_and(|domain| domain.eq_ignore_ascii_case(&self.domain))
         })
     }
 }
@@ -132,6 +128,39 @@ mod tests {
         assert!(
             !employees_mapper().matches(&attacker).await,
             "authorization bypass: 'notexample.com' was treated as a member of 'example.com'",
+        );
+    }
+
+    /// Only the text after the single `@` is the delivery domain. Addresses that place the
+    /// configured domain anywhere else must not match.
+    #[tokio::test]
+    async fn ambiguous_addresses_are_not_granted_reserved_group() {
+        let mapper = employees_mapper();
+
+        for email in [
+            "a@example.com@evil.com",
+            "\"a@example.com@\"@evil.com",
+            "Name <a@evil.com>",
+            "a@example.com <a@evil.com>",
+            "\"a@example.com\" <a@evil.com>",
+            "a(a@example.com@)@evil.com",
+            "a@evil.com(example.com)",
+            "a@evil.com,b@example.com",
+            "a@example.com ",
+        ] {
+            assert!(
+                !mapper.matches(&user_with_email(email)).await,
+                "{email:?} matched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn domain_match_is_case_insensitive() {
+        assert!(
+            employees_mapper()
+                .matches(&user_with_email("Alice@Example.COM"))
+                .await
         );
     }
 }

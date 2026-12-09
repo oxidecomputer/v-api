@@ -19,6 +19,7 @@ cookie = { workspace = true }
 crc32c = { workspace = true }
 dropshot = { workspace = true }
 dropshot-authorization-header = { path = "../dropshot-authorization-header" }
+email_address = { workspace = true }
 futures = { workspace = true }
 google-cloudkms1 = { workspace = true }
 hex = { workspace = true }
@@ -32,7 +33,7 @@ newtype-uuid = { workspace = true }
 partial-struct = { workspace = true }
 rand = { workspace = true, features = ["std"] }
 reqwest = { workspace = true }
-rsa = { workspace = true, features = ["sha2"] }
+rsa = { workspace = true, features = ["pkcs1v15"] }
 schemars = { workspace = true, features = ["chrono"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
@@ -57,7 +58,7 @@ yup-oauth2 = { workspace = true }
 async-trait = { workspace = true }
 aws-lc-rs = { workspace = true }
 mockall = { workspace = true }
-rsa = { workspace = true, features = ["pem"] }
+rsa = { workspace = true }
 tracing-subscriber = { workspace = true }
 v-model = { path = "../v-model", features = ["mock"] }
 

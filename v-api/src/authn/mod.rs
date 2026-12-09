@@ -15,7 +15,7 @@ use rsa::sha2::{Digest, Sha256};
 use rsa::{
     pkcs1v15::Signature,
     pkcs1v15::{SigningKey, VerifyingKey},
-    signature::{RandomizedSigner, SignatureEncoding, Verifier as RsaVerifier},
+    signature::{SignatureEncoding, Signer as RsaSigner, Verifier as RsaVerifier},
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -91,17 +91,12 @@ impl AuthToken {
     where
         T: VAppPermission + PermissionStorage,
     {
-        // Ensure there is a bearer, without it there is nothing else to do
         let bearer = BearerAuth::from_request(rqctx).await.map_err(|err| {
-            tracing::info!(?err, "Failed to extract bearer auth");
-            AuthError::NoToken
+            tracing::info!(?err, "Failed to extract bearer auth for auth token");
+            AuthError::FailedToExtract
         })?;
 
-        // Check that the extracted token actually contains a value
-        let token = bearer.consume().ok_or_else(|| {
-            tracing::debug!("Bearer auth is empty");
-            AuthError::NoToken
-        })?;
+        let token = bearer.consume().ok_or(AuthError::NoToken)?;
 
         let ctx = rqctx.context();
 
@@ -273,8 +268,7 @@ impl Signer {
         match &self.key {
             SignerKey::Local(local) => {
                 tracing::trace!("Signing message");
-                let mut rng = rsa::rand_core::OsRng;
-                let signature = local.signing_key.sign_with_rng(&mut rng, message).to_vec();
+                let signature = local.signing_key.try_sign(message)?.to_vec();
 
                 Ok(signature)
             }
