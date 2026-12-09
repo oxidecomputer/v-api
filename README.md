@@ -81,7 +81,7 @@ The following endpoints are injected by the `inject_endpoints` macro:
 | DELETE | /oauth/client/{client_id}/service-account/permission | Remove a single permission from an OAuth client's service account |
 | GET | /oauth/client/{client_id}/service-account/token | View the unexpired, unrevoked tokens issued to an OAuth client's service account |
 | DELETE | /oauth/client/{client_id}/service-account/token/{token_id} | Revoke a token issued to an OAuth client's service account |
-| POST | /oauth/client/{client_id}/service-account/key | Register an Ed25519 public key that an OAuth client's assertions are verified with |
+| POST | /oauth/client/{client_id}/service-account/key | Register a public key that an OAuth client's assertions are verified with |
 | DELETE | /oauth/client/{client_id}/service-account/key/{key_id} | Remove a public key from an OAuth client |
 | GET | /login/oauth/{provider}/code/authorize | Start an OAuth authorization_code flow |
 | GET | /login/oauth/{provider}/code/callback | Internal url for handling return calls from external OAuth providers |

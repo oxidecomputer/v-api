@@ -2,11 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Assertions are parsed and checked here rather than through `jsonwebtoken::decode`. The crate
-//! types the header `alg` as its own enum, which does not know the RFC 9864 §2.2 `Ed25519` identifier,
-//! so an assertion using it would be refused before its signature was ever checked. Once support
-//! hsa been added we will consider using the crates implementation. For now only the signature
-//! check itself is delegated to the crate.
+//! Assertions are parsed and checked here rather than through `jsonwebtoken::decode`. Our header
+//! policy is stricter than the one the crate applies. Only the signature check itself is delegated
+//! to the crate.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, crypto::verify};
@@ -15,7 +13,7 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned, de::Error as _};
 use thiserror::Error;
 use v_model::{
     OAuthClientId,
-    jwk::{OkpPublicKey, PublicJwk},
+    jwk::{EcPublicKey, PublicJwk},
 };
 
 /// The `client_assertion_type` that identifies a JWT assertion (RFC 7523 §2.2)
@@ -82,13 +80,10 @@ struct AssertionHeader {
     _crit: Option<RefusedParameter>,
 }
 
-/// RFC 9864 §2.2 registers `Ed25519` as the fully specified identifier and §4.1.2 deprecates the
-/// polymorphic `EdDSA`. Both are accepted currently for compatibility. We only support Ed25519 and
-/// therefore for our use case they are equivalent.
+/// RFC 7518 §3.4 defines `ES384` as ECDSA over P-384 with SHA-384
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 enum AssertionAlgorithm {
-    EdDSA,
-    Ed25519,
+    ES384,
 }
 
 /// RFC 7523 §3 does not require `typ`, so it may be absent. When present it must say the
@@ -201,16 +196,16 @@ impl UnverifiedAssertion {
         policy: &AssertionPolicy,
     ) -> Result<AssertionClaims, AssertionError> {
         let decoding_key = match key {
-            PublicJwk::Okp(OkpPublicKey::Ed25519 { x, .. }) => {
-                DecodingKey::from_ed_components(&URL_SAFE_NO_PAD.encode(x))
-                    .map_err(|_| AssertionError::UnsupportedKey)
-            }
+            PublicJwk::Ec(EcPublicKey::P384 { x, y, .. }) => DecodingKey::from_ec_components(
+                &URL_SAFE_NO_PAD.encode(x),
+                &URL_SAFE_NO_PAD.encode(y),
+            )
+            .map_err(|_| AssertionError::UnsupportedKey),
             _ => Err(AssertionError::UnsupportedKey),
         }?;
 
-        // Both accepted identifiers name the same Ed25519 signature check
         let algorithm = match self.header.alg {
-            AssertionAlgorithm::EdDSA | AssertionAlgorithm::Ed25519 => Algorithm::EdDSA,
+            AssertionAlgorithm::ES384 => Algorithm::ES384,
         };
 
         let valid = verify(
@@ -258,7 +253,7 @@ impl UnverifiedAssertion {
 pub(crate) mod tests {
     use aws_lc_rs::{
         rand::SystemRandom,
-        signature::{Ed25519KeyPair, KeyPair},
+        signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
     };
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use chrono::Utc;
@@ -273,19 +268,25 @@ pub(crate) mod tests {
 
     /// A client key pair for signing test assertions with
     pub struct TestKey {
-        pair: Ed25519KeyPair,
+        pair: EcdsaKeyPair,
     }
 
     impl TestKey {
         pub fn new() -> Self {
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            let alg = &ECDSA_P384_SHA384_FIXED_SIGNING;
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &SystemRandom::new()).unwrap();
             Self {
-                pair: Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+                pair: EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).unwrap(),
             }
         }
 
         pub fn public_jwk(&self) -> PublicJwk {
-            PublicJwk::ed25519(self.pair.public_key().as_ref().try_into().unwrap())
+            // The public key is the uncompressed point, a 0x04 tag followed by x and y
+            let point = self.pair.public_key().as_ref();
+            PublicJwk::p384(
+                point[1..49].try_into().unwrap(),
+                point[49..].try_into().unwrap(),
+            )
         }
 
         /// Signs an arbitrary header and claims
@@ -295,7 +296,10 @@ pub(crate) mod tests {
                 URL_SAFE_NO_PAD.encode(header.to_string()),
                 URL_SAFE_NO_PAD.encode(claims.to_string())
             );
-            let signature = self.pair.sign(input.as_bytes());
+            let signature = self
+                .pair
+                .sign(&SystemRandom::new(), input.as_bytes())
+                .unwrap();
             format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()))
         }
 
@@ -306,7 +310,7 @@ pub(crate) mod tests {
     }
 
     pub fn header(kid: &str) -> Value {
-        json!({ "alg": "EdDSA", "kid": kid, "typ": "JWT" })
+        json!({ "alg": "ES384", "kid": kid, "typ": "JWT" })
     }
 
     pub fn claims(client_id: TypedUuid<OAuthClientId>) -> Value {
@@ -348,17 +352,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn accepts_both_ed25519_identifiers() {
-        let key = TestKey::new();
-        let client = TypedUuid::new_v4();
-
-        for alg in ["EdDSA", "Ed25519"] {
-            let assertion = key.sign(&with(header("kid"), "alg", json!(alg)), &claims(client));
-            assert_eq!(Ok(()), check(&key, &assertion), "{alg}");
-        }
-    }
-
-    #[test]
     fn accepts_the_allowed_types() {
         let key = TestKey::new();
         let client = TypedUuid::new_v4();
@@ -386,13 +379,15 @@ pub(crate) mod tests {
         assert_eq!("the-kid", assertion.untrusted_kid());
     }
 
-    /// Every algorithm other than Ed25519 is refused, whatever the signature
+    /// Every algorithm other than ES384 is refused, whatever the signature
     #[test]
     fn refuses_other_algorithms() {
         let key = TestKey::new();
         let client = TypedUuid::new_v4();
 
-        for alg in ["none", "HS256", "RS256", "PS256", "ES256", "Ed448"] {
+        for alg in [
+            "none", "HS256", "RS256", "PS256", "ES256", "EdDSA", "Ed25519",
+        ] {
             let assertion = key.sign(&with(header("kid"), "alg", json!(alg)), &claims(client));
             assert!(
                 matches!(check(&key, &assertion), Err(AssertionError::Header(_))),

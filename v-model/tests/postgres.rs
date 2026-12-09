@@ -610,7 +610,7 @@ fn new_key(client_id: TypedUuid<OAuthClientId>, thumbprint: &str) -> NewOAuthCli
         oauth_client_id: client_id,
         thumbprint: thumbprint.to_string(),
         // A distinct key per thumbprint, which is all these tests need
-        jwk: PublicJwk::ed25519([*thumbprint.as_bytes().last().unwrap(); 32]),
+        jwk: PublicJwk::p384([*thumbprint.as_bytes().last().unwrap(); 48], [0; 48]),
     }
 }
 

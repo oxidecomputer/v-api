@@ -7,11 +7,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, de::Error as _};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use v_model::jwk::{OkpPublicKey, PublicJwk};
+use v_model::jwk::{EcPublicKey, PublicJwk};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ClientKeyError {
-    #[error("Only Ed25519 keys are accepted")]
+    #[error("Only P-384 keys are accepted")]
     UnsupportedKey,
 }
 
@@ -20,10 +20,14 @@ pub enum ClientKeyError {
 pub struct SubmittedJwk {
     kty: KeyType,
     crv: Curve,
-    /// The 32 byte Ed25519 public key in unpadded base64url
+    /// The 48 byte x coordinate in unpadded base64url
     #[serde(with = "v_model::jwk::base64url_bytes")]
     #[schemars(with = "String")]
-    x: [u8; 32],
+    x: [u8; 48],
+    /// The 48 byte y coordinate in unpadded base64url
+    #[serde(with = "v_model::jwk::base64url_bytes")]
+    #[schemars(with = "String")]
+    y: [u8; 48],
     #[serde(rename = "use")]
     key_use: KeyUse,
     /// Optional, as RFC 7517 §4.3 advises against using it alongside `use`. When it is present it
@@ -51,16 +55,17 @@ pub struct SubmittedJwk {
     _x5t_s256: Option<CertificateMember>,
 }
 
-/// The Octet Key Pair key type from RFC 8037 §2
+/// The elliptic curve key type from RFC 7518 §6.2
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 pub enum KeyType {
-    #[serde(rename = "OKP")]
-    Okp,
+    #[serde(rename = "EC")]
+    Ec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 pub enum Curve {
-    Ed25519,
+    #[serde(rename = "P-384")]
+    P384,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -75,12 +80,11 @@ pub enum KeyOperation {
     Verify,
 }
 
-/// The algorithm a key is used with. RFC 9864 §2.2 registers `Ed25519` as the fully specified
-/// identifier. We support EdDSA for compatibility.
+/// The algorithm a key is used with. RFC 7518 §3.4 defines `ES384` as ECDSA over P-384 with
+/// SHA-384.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 pub enum KeyAlgorithm {
-    EdDSA,
-    Ed25519,
+    ES384,
 }
 
 /// Stands in for the `d` member (private key material). It is not allowed.
@@ -116,16 +120,17 @@ impl SubmittedJwk {
         // These fields have been verified during deserialization, ensuring that the key is of a
         // supported form and can be transformed into a PublicJwk
         let SubmittedJwk {
-            kty: KeyType::Okp,
-            crv: Curve::Ed25519,
+            kty: KeyType::Ec,
+            crv: Curve::P384,
             x,
+            y,
             key_use: KeyUse::Signature,
             key_ops: None | Some([KeyOperation::Verify]),
-            alg: KeyAlgorithm::EdDSA | KeyAlgorithm::Ed25519,
+            alg: KeyAlgorithm::ES384,
             ..
         } = self;
 
-        PublicJwk::ed25519(x)
+        PublicJwk::p384(x, y)
     }
 }
 
@@ -137,12 +142,13 @@ pub trait JwkThumbprint {
 impl JwkThumbprint for PublicJwk {
     fn thumbprint(&self) -> Result<String, ClientKeyError> {
         // RFC 7638 §3 hashes the required members of a key in lexicographic order with no
-        // whitespace. RFC 8037 §2 defines the required members of an OKP key as crv, kty, and x.
+        // whitespace. RFC 7638 §3.2 defines the required members of an EC key as crv, kty, x, and y.
         match self {
-            PublicJwk::Okp(OkpPublicKey::Ed25519 { x, .. }) => {
+            PublicJwk::Ec(EcPublicKey::P384 { x, y, .. }) => {
                 let canonical = format!(
-                    r#"{{"crv":"Ed25519","kty":"OKP","x":"{}"}}"#,
-                    URL_SAFE_NO_PAD.encode(x)
+                    r#"{{"crv":"P-384","kty":"EC","x":"{}","y":"{}"}}"#,
+                    URL_SAFE_NO_PAD.encode(x),
+                    URL_SAFE_NO_PAD.encode(y)
                 );
                 Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes())))
             }
@@ -157,17 +163,19 @@ mod tests {
 
     use super::{JwkThumbprint, SubmittedJwk};
 
-    /// The example Ed25519 public key from RFC 8037 Appendix A.2
-    const RFC_8037_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+    /// A P-384 public key generated with OpenSSL
+    const X: &str = "Ua0xGvwgbhELTds9y9PgeM5pE4vrjw0XDdKUTF0I8K0LXOiA2PG_-rTJWNIM7Y3p";
+    const Y: &str = "fMxhC5YOdDmjnIEuM5tTdFAg_DZZt-gqY2ViwECwODQL0KmJyUSAnsNialnlOpJl";
 
     fn valid() -> Value {
         json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": RFC_8037_X,
+            "kty": "EC",
+            "crv": "P-384",
+            "x": X,
+            "y": Y,
             "use": "sig",
             "key_ops": ["verify"],
-            "alg": "EdDSA",
+            "alg": "ES384",
         })
     }
 
@@ -182,9 +190,8 @@ mod tests {
     }
 
     #[test]
-    fn accepts_an_ed25519_signing_key() {
+    fn accepts_a_p384_signing_key() {
         assert!(submit(valid()).is_ok());
-        assert!(submit(with("alg", json!("Ed25519"))).is_ok());
     }
 
     /// `key_ops` may be left out, since `use` already says the key verifies signatures
@@ -202,7 +209,7 @@ mod tests {
     /// Every member the policy describes must be present
     #[test]
     fn refuses_keys_missing_a_required_member() {
-        for member in ["kty", "crv", "x", "use", "alg"] {
+        for member in ["kty", "crv", "x", "y", "use", "alg"] {
             let mut jwk = valid();
             jwk.as_object_mut().unwrap().remove(member);
             assert!(submit(jwk).is_err(), "accepted a key without {member}");
@@ -212,16 +219,17 @@ mod tests {
     #[test]
     fn refuses_values_outside_the_policy() {
         for (member, value) in [
-            ("kty", json!("EC")),
-            ("kty", json!("okp")),
-            ("crv", json!("Ed448")),
-            ("crv", json!("X25519")),
+            ("kty", json!("OKP")),
+            ("kty", json!("ec")),
+            ("crv", json!("P-256")),
+            ("crv", json!("Ed25519")),
             ("use", json!("enc")),
             ("key_ops", json!(["sign"])),
             ("key_ops", json!(["verify", "sign"])),
             ("key_ops", json!([])),
             ("alg", json!("RS256")),
             ("alg", json!("ES256")),
+            ("alg", json!("EdDSA")),
         ] {
             assert!(
                 submit(with(member, value.clone())).is_err(),
@@ -245,7 +253,7 @@ mod tests {
     /// A submitted private key is refused, and the refusal says why
     #[test]
     fn refuses_private_key_material() {
-        let err = submit(with("d", json!(RFC_8037_X))).unwrap_err();
+        let err = submit(with("d", json!(X))).unwrap_err();
         assert!(err.to_string().contains("private key"), "{err}");
     }
 
@@ -258,21 +266,17 @@ mod tests {
     }
 
     #[test]
-    fn refuses_public_keys_that_are_not_32_bytes_of_unpadded_base64url() {
-        for x in [
-            json!(format!("{RFC_8037_X}=")),
-            json!("AAAA"),
-            json!("not base64!"),
-        ] {
+    fn refuses_public_keys_that_are_not_48_bytes_of_unpadded_base64url() {
+        for x in [json!(format!("{X}=")), json!("AAAA"), json!("not base64!")] {
             assert!(submit(with("x", x.clone())).is_err(), "accepted x {x}");
         }
     }
 
-    /// The thumbprint RFC 8037 Appendix A.3 gives for its example key
+    /// The thumbprint of the example key, computed independently of this module
     #[test]
     fn computes_the_rfc_7638_thumbprint() {
         assert_eq!(
-            "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+            "0LFInYhzdaJiuYYGUJ2OAqhdQQ6B1Mdx7iF0nPhjt60",
             submit(valid())
                 .unwrap()
                 .into_public_jwk()

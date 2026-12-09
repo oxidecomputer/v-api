@@ -20,29 +20,34 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kty")]
 #[non_exhaustive]
 pub enum PublicJwk {
-    /// An Octet Key Pair key as defined by RFC 8037 §2
-    #[serde(rename = "OKP")]
-    Okp(OkpPublicKey),
+    /// An elliptic curve key as defined by RFC 7518 §6.2
+    #[serde(rename = "EC")]
+    Ec(EcPublicKey),
 }
 
 impl PublicJwk {
-    /// An Ed25519 public key
-    pub fn ed25519(public_key: [u8; 32]) -> Self {
-        Self::Okp(OkpPublicKey::Ed25519 { x: public_key })
+    /// A P-384 public key
+    pub fn p384(x: [u8; 48], y: [u8; 48]) -> Self {
+        Self::Ec(EcPublicKey::P384 { x, y })
     }
 }
 
-/// The public half of an Octet Key Pair key, selected by its `crv` member
+/// The public half of an elliptic curve key, selected by its `crv` member
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "crv", deny_unknown_fields)]
 #[non_exhaustive]
-pub enum OkpPublicKey {
+pub enum EcPublicKey {
+    #[serde(rename = "P-384")]
     #[non_exhaustive]
-    Ed25519 {
-        /// The 32 byte public key
+    P384 {
+        /// The 48 byte x coordinate
         #[serde(with = "base64url_bytes")]
         #[schemars(with = "String")]
-        x: [u8; 32],
+        x: [u8; 48],
+        /// The 48 byte y coordinate
+        #[serde(with = "base64url_bytes")]
+        #[schemars(with = "String")]
+        y: [u8; 48],
     },
 }
 
@@ -95,34 +100,48 @@ mod tests {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
 
-    use super::{OkpPublicKey, PublicJwk};
+    use super::{EcPublicKey, PublicJwk};
 
-    const KEY: [u8; 32] = [7; 32];
+    const X: [u8; 48] = [7; 48];
+    const Y: [u8; 48] = [9; 48];
 
     fn parse(value: Value) -> Result<PublicJwk, serde_json::Error> {
         serde_json::from_value(value)
     }
 
-    #[test]
-    fn serializes_as_an_rfc_8037_jwk() {
-        let jwk = serde_json::to_value(PublicJwk::ed25519(KEY)).unwrap();
+    fn jwk() -> Value {
+        json!({
+            "kty": "EC",
+            "crv": "P-384",
+            "x": URL_SAFE_NO_PAD.encode(X),
+            "y": URL_SAFE_NO_PAD.encode(Y),
+        })
+    }
 
-        assert_eq!(
-            json!({ "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(KEY) }),
-            jwk
-        );
-        assert_eq!(PublicJwk::ed25519(KEY), parse(jwk).unwrap());
+    #[test]
+    fn serializes_as_an_rfc_7518_jwk() {
+        let serialized = serde_json::to_value(PublicJwk::p384(X, Y)).unwrap();
+
+        assert_eq!(jwk(), serialized);
+        assert_eq!(PublicJwk::p384(X, Y), parse(serialized).unwrap());
     }
 
     /// Members may arrive in any order, as JSON objects are unordered
     #[test]
     fn selects_the_key_by_type_and_curve() {
-        let jwk =
-            parse(json!({ "x": URL_SAFE_NO_PAD.encode(KEY), "crv": "Ed25519", "kty": "OKP" }))
-                .unwrap();
+        let jwk = parse(json!({
+            "y": URL_SAFE_NO_PAD.encode(Y),
+            "x": URL_SAFE_NO_PAD.encode(X),
+            "crv": "P-384",
+            "kty": "EC",
+        }))
+        .unwrap();
 
         match jwk {
-            PublicJwk::Okp(OkpPublicKey::Ed25519 { x }) => assert_eq!(KEY, x),
+            PublicJwk::Ec(EcPublicKey::P384 { x, y }) => {
+                assert_eq!(X, x);
+                assert_eq!(Y, y);
+            }
         }
     }
 
@@ -130,12 +149,11 @@ mod tests {
     #[test]
     fn refuses_unknown_members() {
         for (member, value) in [
-            ("d", json!(URL_SAFE_NO_PAD.encode(KEY))),
+            ("d", json!(URL_SAFE_NO_PAD.encode(X))),
             ("x5c", json!(["certificate"])),
             ("use", json!("sig")),
         ] {
-            let mut jwk =
-                json!({ "kty": "OKP", "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(KEY) });
+            let mut jwk = jwk();
             jwk[member] = value;
             assert!(parse(jwk).is_err(), "accepted a key with {member}");
         }
@@ -145,35 +163,41 @@ mod tests {
     fn refuses_unsupported_key_types_and_curves() {
         for (kty, crv) in [
             ("EC", "P-256"),
-            ("RSA", "Ed25519"),
-            ("OKP", "Ed448"),
-            ("OKP", "X25519"),
+            ("EC", "P-521"),
+            ("RSA", "P-384"),
+            ("OKP", "Ed25519"),
         ] {
-            let jwk = json!({ "kty": kty, "crv": crv, "x": URL_SAFE_NO_PAD.encode(KEY) });
+            let mut jwk = jwk();
+            jwk["kty"] = json!(kty);
+            jwk["crv"] = json!(crv);
             assert!(parse(jwk).is_err(), "accepted kty {kty} with crv {crv}");
         }
 
-        assert!(parse(json!({ "crv": "Ed25519", "x": URL_SAFE_NO_PAD.encode(KEY) })).is_err());
-        assert!(parse(json!({ "kty": "OKP", "x": URL_SAFE_NO_PAD.encode(KEY) })).is_err());
+        let mut jwk = jwk();
+        jwk.as_object_mut().unwrap().remove("kty");
+        assert!(parse(jwk).is_err());
     }
 
     #[test]
-    fn refuses_ed25519_keys_that_are_not_32_bytes() {
-        for length in [31, 33, 57] {
-            let x = URL_SAFE_NO_PAD.encode(vec![7; length]);
-            let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": x });
-            assert!(parse(jwk).is_err(), "accepted a {length} byte key");
+    fn refuses_coordinates_that_are_not_48_bytes() {
+        for length in [32, 47, 49] {
+            for member in ["x", "y"] {
+                let mut jwk = jwk();
+                jwk[member] = json!(URL_SAFE_NO_PAD.encode(vec![7; length]));
+                assert!(parse(jwk).is_err(), "accepted a {length} byte {member}");
+            }
         }
     }
 
     /// JWK members are unpadded base64url, so padded or standard base64 is refused
     #[test]
     fn refuses_other_base64_encodings() {
-        let padded = format!("{}=", URL_SAFE_NO_PAD.encode(KEY));
-        let standard = base64::engine::general_purpose::STANDARD.encode([0xfb; 32]);
+        let padded = format!("{}=", URL_SAFE_NO_PAD.encode([7; 47]));
+        let standard = base64::engine::general_purpose::STANDARD.encode([0xfb; 48]);
 
         for x in [padded, standard] {
-            let jwk = json!({ "kty": "OKP", "crv": "Ed25519", "x": x });
+            let mut jwk = jwk();
+            jwk["x"] = json!(x);
             assert!(parse(jwk).is_err(), "accepted {x}");
         }
     }

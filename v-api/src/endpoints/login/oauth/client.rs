@@ -213,7 +213,6 @@ pub struct AddOAuthClientKeyPath {
     pub client_id: TypedUuid<OAuthClientId>,
 }
 
-// TODO: Only Ed25519 keys are accepted currently. We need to expand this.
 /// Registers the public half of a key pair that a client signs its client credentials assertions
 /// with. The client keeps the private key, and its assertions are verified against this public
 /// key.
@@ -658,8 +657,9 @@ mod tests {
         }
     }
 
-    /// The example Ed25519 public key from RFC 8037 Appendix A.2
-    const RFC_8037_X: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+    /// A P-384 public key generated with OpenSSL
+    const X: &str = "Ua0xGvwgbhELTds9y9PgeM5pE4vrjw0XDdKUTF0I8K0LXOiA2PG_-rTJWNIM7Y3p";
+    const Y: &str = "fMxhC5YOdDmjnIEuM5tTdFAg_DZZt-gqY2ViwECwODQL0KmJyUSAnsNialnlOpJl";
 
     fn submitted(jwk: serde_json::Value) -> crate::authn::client_key::SubmittedJwk {
         serde_json::from_value(jwk).unwrap()
@@ -667,12 +667,13 @@ mod tests {
 
     fn valid_jwk() -> serde_json::Value {
         json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": RFC_8037_X,
+            "kty": "EC",
+            "crv": "P-384",
+            "x": X,
+            "y": Y,
             "use": "sig",
             "key_ops": ["verify"],
-            "alg": "EdDSA",
+            "alg": "ES384",
         })
     }
 
@@ -720,7 +721,7 @@ mod tests {
                 id: *id,
                 oauth_client_id: TypedUuid::new_v4(),
                 thumbprint: "thumbprint".to_string(),
-                jwk: PublicJwk::ed25519([7; 32]),
+                jwk: PublicJwk::p384([7; 48], [7; 48]),
             })))
         });
 
@@ -756,7 +757,7 @@ mod tests {
         let inserted = inserted.lock().unwrap();
         assert_eq!(client_id, inserted[0].oauth_client_id);
         assert_eq!(
-            "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+            "0LFInYhzdaJiuYYGUJ2OAqhdQQ6B1Mdx7iF0nPhjt60",
             inserted[0].thumbprint
         );
     }
@@ -798,7 +799,7 @@ mod tests {
             id: TypedUuid::new_v4(),
             oauth_client_id: client_id,
             thumbprint: "thumbprint".to_string(),
-            jwk: PublicJwk::ed25519([7; 32]),
+            jwk: PublicJwk::p384([7; 48], [7; 48]),
         });
         let key_id = key.id;
         let (ctx, _) = key_ctx(client_id, vec![key], false).await;

@@ -52,10 +52,7 @@ where
             "urn:ietf:params:oauth:grant-type:device_code".to_string(),
         ],
         token_endpoint_auth_methods_supported: vec!["private_key_jwt".to_string()],
-        token_endpoint_auth_signing_alg_values_supported: vec![
-            "Ed25519".to_string(),
-            "EdDSA".to_string(),
-        ],
+        token_endpoint_auth_signing_alg_values_supported: vec!["ES384".to_string()],
     }))
 }
 
