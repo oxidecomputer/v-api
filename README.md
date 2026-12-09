@@ -63,6 +63,22 @@ let mut api = ApiDescription::new().tag_config(/** ... **/);
 inject_endpoints!(api);
 ```
 
+To register only some of the endpoints (for example a public server exposing only magic link
+login), use the group macros instead of `inject_endpoints`. `inject_endpoints` registers all of them.
+
+| Macro | Endpoints |
+|-------|-----------|
+| `inject_v_well_known_endpoints` | `/.well-known/*` |
+| `inject_v_self_endpoints` | `/self` |
+| `inject_v_user_endpoints` | `/api-user*`, `/api-user-provider/*`, `/group-membership/*` |
+| `inject_v_group_endpoints` | `/group*` |
+| `inject_v_mapper_endpoints` | `/mapper*` |
+| `inject_v_oauth_client_endpoints` | `/oauth/client*` |
+| `inject_v_oauth_login_endpoints` | `/login/oauth/*` |
+| `inject_v_magic_link_client_endpoints` | `/magic/client*` |
+| `inject_v_magic_link_login_endpoints` | `/login/magic/*` |
+| `inject_v_local_login_endpoints` | `/login/local` (invoking crate's `local-dev` feature only) |
+
 ### Endpoints
 
 The following endpoints are injected by the `inject_endpoints` macro:

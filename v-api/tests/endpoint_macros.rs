@@ -62,6 +62,28 @@ mod system {
     }
 }
 
+/// A subset of the system endpoints, as a public, applicant-facing server would register them.
+mod public {
+    use super::{Context, Permissions};
+    use dropshot::ApiDescription;
+    use v_api::{
+        inject_v_magic_link_login_endpoints, inject_v_self_endpoints,
+        inject_v_well_known_endpoints, v_system_endpoints,
+    };
+
+    v_system_endpoints!(Context, Permissions);
+
+    pub fn api() -> ApiDescription<Context> {
+        let mut api = ApiDescription::new();
+
+        inject_v_well_known_endpoints!(api);
+        inject_v_self_endpoints!(api);
+        inject_v_magic_link_login_endpoints!(api);
+
+        api
+    }
+}
+
 /// The paths of the registered endpoints, taken from the generated OpenAPI document.
 fn registered_paths(api: &ApiDescription<Context>) -> BTreeSet<String> {
     let document = api
@@ -124,5 +146,25 @@ fn metrics_endpoint_is_registered() {
     assert!(
         paths.contains("/v/metrics"),
         "/v/metrics was not registered"
+    );
+}
+
+/// The group macros register only their own endpoints
+#[test]
+fn group_endpoints_register_only_their_group() {
+    let paths = registered_paths(&public::api());
+
+    assert_eq!(
+        paths,
+        BTreeSet::from(
+            [
+                "/.well-known/jwks.json",
+                "/.well-known/openid-configuration",
+                "/login/magic/{channel}/exchange",
+                "/login/magic/{channel}/send",
+                "/self",
+            ]
+            .map(String::from)
+        )
     );
 }
