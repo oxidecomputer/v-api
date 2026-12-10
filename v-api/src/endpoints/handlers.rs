@@ -915,7 +915,7 @@ mod macros {
         };
     }
 
-    /// OAuth login flows and the token endpoint
+    /// OAuth login flows
     #[macro_export]
     macro_rules! inject_endpoints_oauth {
         ($api:ident) => {
@@ -936,7 +936,13 @@ mod macros {
                 .expect("Failed to register endpoint");
             $api.register(exchange_device_token)
                 .expect("Failed to register endpoint");
+        };
+    }
 
+    /// Service account tokens via the OAuth client credentials grant
+    #[macro_export]
+    macro_rules! inject_endpoints_service_account {
+        ($api:ident) => {
             // Client Credentials
             $api.register(client_credentials_token)
                 .expect("Failed to register endpoint");
@@ -1032,6 +1038,7 @@ mod macros {
             $crate::inject_endpoints_user!($api);
             $crate::inject_endpoints_user_admin!($api);
             $crate::inject_endpoints_oauth!($api);
+            $crate::inject_endpoints_service_account!($api);
             $crate::inject_endpoints_oauth_admin!($api);
             $crate::inject_endpoints_magic_link!($api);
             $crate::inject_endpoints_magic_link_admin!($api);

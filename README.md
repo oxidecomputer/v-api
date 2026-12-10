@@ -69,7 +69,8 @@ endpoints), use the group macros instead of `inject_endpoints`. `inject_endpoint
 - `inject_endpoints_well_known`: `/.well-known/*`
 - `inject_endpoints_user`: `/self`
 - `inject_endpoints_user_admin`: `/api-user*`, `/api-user-provider/*`, `/group-membership/*`, `/group*`, `/mapper*`
-- `inject_endpoints_oauth`: `/login/oauth/*`, `/oauth/token`
+- `inject_endpoints_oauth`: `/login/oauth/*`
+- `inject_endpoints_service_account`: `/oauth/token`
 - `inject_endpoints_oauth_admin`: `/oauth/client*`
 - `inject_endpoints_magic_link`: `/login/magic/*`
 - `inject_endpoints_magic_link_admin`: `/magic/client*`
