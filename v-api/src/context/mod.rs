@@ -15,7 +15,7 @@ use slog::Logger;
 use std::{collections::BTreeSet, fmt::Debug, future::Future, path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tracing::instrument;
-use user::{RegisteredAccessToken, UserContextError};
+use user::{RegisteredAccessToken, UnboundedCredential, UserContextError};
 use uuid::Uuid;
 #[cfg(feature = "sagas")]
 use v_model::saga::{
@@ -781,8 +781,12 @@ where
             )
             .await?;
 
-        // This check attempts to prevent a stolen link request from being activated
-        if caller.can(&VPermission::ManageApiUser(link_request.source_user_id).into()) {
+        // Completing a link lets the source login identity sign in as the target user with full
+        // access. Only the target user may complete it.
+        if caller.is(&link_request.target_user_id)
+            && caller.get::<UnboundedCredential>().is_some()
+            && caller.can(&VPermission::ManageApiUser(link_request.source_user_id).into())
+        {
             provider.user_id = link_request.target_user_id;
 
             tracing::info!(?provider, "Created provider update");
@@ -1300,13 +1304,13 @@ mod tests {
     use uuid::Uuid;
     use v_model::{
         AccessGroup, AccessGroupId, AccessGroupSource, AccessToken, AccessTokenId, ApiUser,
-        ApiUserInfo, ApiUserProvider, OAuthClient, OAuthClientId, ServiceAccount,
+        ApiUserInfo, ApiUserProvider, LinkRequest, OAuthClient, OAuthClientId, ServiceAccount,
         ServiceAccountToken, ServiceAccountTokenId, UserId,
         permissions::{Caller, Permissions, Principal},
         storage::{
             AccessGroupFilter, ListPagination, MockAccessGroupStore, MockAccessTokenStore,
-            MockApiUserStore, MockOAuthClientStore, MockServiceAccountStore,
-            MockServiceAccountTokenStore, StoreError,
+            MockApiUserProviderStore, MockApiUserStore, MockLinkRequestStore, MockOAuthClientStore,
+            MockServiceAccountStore, MockServiceAccountTokenStore, StoreError,
         },
     };
 
@@ -1316,7 +1320,10 @@ mod tests {
             AuthToken, UserToken,
             jwt::{Jwt, ServiceAccountClaims, TokenClaims, UserClaims},
         },
-        context::{ServiceAccountCallerError, user::UserContextError},
+        context::{
+            ServiceAccountCallerError,
+            user::{UnboundedCredential, UserContextError},
+        },
         permissions::VPermission,
         util::tests::{MockKey, mock_key},
     };
@@ -2189,6 +2196,130 @@ mod tests {
                 other
             ),
         }
+    }
+
+    /// Build a context holding one link request that moves a provider from
+    /// the source user to the target user.
+    async fn link_context(
+        source_id: TypedUuid<UserId>,
+        target_id: TypedUuid<UserId>,
+    ) -> (VContext<VPermission>, LinkRequest) {
+        let provider = ApiUserProvider {
+            id: TypedUuid::new_v4(),
+            user_id: source_id,
+            provider: "test".to_string(),
+            provider_id: "test_id".to_string(),
+            emails: vec![],
+            display_names: vec![],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        };
+        let link_request = LinkRequest {
+            id: TypedUuid::new_v4(),
+            source_provider_id: provider.id,
+            source_user_id: source_id,
+            target_user_id: target_id,
+            secret_signature: String::new(),
+            created_at: Utc::now(),
+            expires_at: Utc::now() + TimeDelta::try_minutes(5).unwrap(),
+            completed_at: None,
+        };
+
+        let mut provider_store = MockApiUserProviderStore::new();
+        let stored = provider.clone();
+        provider_store
+            .expect_get()
+            .returning(move |_, _| Ok(Some(stored.clone())));
+        provider_store.expect_transfer().returning(move |new, _| {
+            Ok(ApiUserProvider {
+                user_id: new.user_id,
+                ..provider.clone()
+            })
+        });
+
+        let mut link_store = MockLinkRequestStore::new();
+        let stored = link_request.clone();
+        link_store
+            .expect_upsert()
+            .returning(move |_| Ok(stored.clone()));
+
+        let mut storage = MockStorage::new();
+        storage.api_user_provider_store = Some(Arc::new(provider_store));
+        storage.link_request_store = Some(Arc::new(link_store));
+
+        (mock_context(Arc::new(storage)).await, link_request)
+    }
+
+    fn link_caller(
+        target_id: TypedUuid<UserId>,
+        source_id: TypedUuid<UserId>,
+    ) -> Caller<VPermission> {
+        Caller {
+            principal: Principal::User(target_id),
+            permissions: vec![
+                VPermission::GetApiUser(source_id),
+                VPermission::ManageApiUser(source_id),
+            ]
+            .into(),
+            extensions: Default::default(),
+        }
+    }
+
+    /// The target user may complete a link through a credential that has no
+    /// boundary.
+    #[tokio::test]
+    async fn link_from_unbounded_credential_is_allowed() {
+        let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
+        let (ctx, link_request) = link_context(source_id, target_id).await;
+
+        let mut caller = link_caller(target_id, source_id);
+        caller.insert(UnboundedCredential);
+
+        let provider = ctx
+            .complete_link_request(&caller, link_request)
+            .await
+            .expect("the target user should be able to complete a link");
+
+        assert_eq!(provider.user_id, target_id);
+    }
+
+    /// A bounded credential for the target user must not complete a link, even
+    /// when it may manage the source user. The linked identity would sign in
+    /// as the target user with full access.
+    #[tokio::test]
+    async fn link_from_bounded_credential_is_rejected() {
+        let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
+        let (ctx, link_request) = link_context(source_id, target_id).await;
+
+        let caller = link_caller(target_id, source_id);
+
+        let result = ctx.complete_link_request(&caller, link_request).await;
+
+        assert!(
+            result.is_err(),
+            "a bounded credential completed a link; provider = {:?}",
+            result,
+        );
+    }
+
+    /// Only the target user may complete a link, even through a credential
+    /// that has no boundary.
+    #[tokio::test]
+    async fn link_for_another_user_is_rejected() {
+        let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
+        let (ctx, link_request) = link_context(source_id, target_id).await;
+
+        let mut caller = link_caller(TypedUuid::new_v4(), source_id);
+        caller.insert(UnboundedCredential);
+
+        let result = ctx.complete_link_request(&caller, link_request).await;
+
+        assert!(
+            result.is_err(),
+            "a link was completed by a user other than the target; provider = {:?}",
+            result,
+        );
     }
 }
 
