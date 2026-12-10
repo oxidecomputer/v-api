@@ -776,7 +776,10 @@ mod tests {
     };
 
     use crate::{
-        context::test_mocks::{MockStorage, mock_context},
+        context::{
+            test_mocks::{MockStorage, mock_context},
+            user::UnboundedCredential,
+        },
         endpoints::api_user::{
             ApiKeyCreateParams, ApiUserEmailUpdateParams, ApiUserPath, ApiUserPermissionParams,
             ApiUserTokenPath, add_api_user_permission_inner, create_api_user_token_inner,
@@ -1085,7 +1088,7 @@ mod tests {
         assert_eq!(get_status(&resp), StatusCode::NOT_FOUND);
 
         // 4. Succeed in creating token
-        let success_permissions = Caller {
+        let mut success_permissions = Caller {
             principal: Principal::User(allowed_user_path.user_id),
             permissions: vec![
                 VPermission::GetApiUser(allowed_user_path.user_id),
@@ -1094,6 +1097,7 @@ mod tests {
             .into(),
             extensions: HashMap::default(),
         };
+        success_permissions.insert(UnboundedCredential);
 
         let resp = create_api_user_token_inner(
             &ctx,
