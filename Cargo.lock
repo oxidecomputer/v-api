@@ -4804,6 +4804,7 @@ version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "chrono",
  "cookie",
@@ -4924,6 +4925,7 @@ version = "0.7.1"
 dependencies = [
  "async-bb8-diesel",
  "async-trait",
+ "base64 0.23.1",
  "bb8",
  "chrono",
  "diesel",
