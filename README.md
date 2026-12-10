@@ -68,10 +68,13 @@ endpoints), use the group macros instead of `inject_endpoints`. `inject_endpoint
 
 | Macro | Endpoints |
 |-------|-----------|
-| `inject_v_core_endpoints` | `/.well-known/*` <br/> `/self` <br/> `/api-user*` <br/> `/api-user-provider/*` <br/> `/group-membership/*` <br/> `/group*` |
-| `inject_v_mapper_endpoints` | `/mapper*` |
-| `inject_v_oauth_endpoints` | `/oauth/client*` <br/> `/oauth/token` <br/> `/login/oauth/*` |
-| `inject_v_magic_link_endpoints` | `/magic/client*` <br/> `/login/magic/*` |
+| `inject_v_well_known_endpoints` | `/.well-known/*` |
+| `inject_v_self_endpoints` | `/self` |
+| `inject_v_admin_endpoints` | `/api-user*` <br/> `/api-user-provider/*` <br/> `/group-membership/*` <br/> `/group*` <br/> `/mapper*` |
+| `inject_v_oauth_endpoints` | `/login/oauth/*` <br/> `/oauth/token` |
+| `inject_v_oauth_admin_endpoints` | `/oauth/client*` |
+| `inject_v_magic_link_endpoints` | `/login/magic/*` |
+| `inject_v_magic_link_admin_endpoints` | `/magic/client*` |
 | `inject_v_local_dev_endpoints` | `/login/local` (invoking crate's `local-dev` feature only) |
 
 ### Endpoints
