@@ -284,13 +284,14 @@ where
                     BasePermissions::Restricted(<T as AsScope>::from_scope(jwt.claims.scp.iter())?)
                 };
 
-                // Verify that the access token has not been revoked and is known
-                let token = AccessTokenStore::get(&*self.storage, &jwt.claims.jti, false).await?;
-                if token.is_none() {
-                    Err(UserContextError::InvalidToken)?
-                }
+                // Verify that the access token is known, has not been revoked,
+                // and was issued to the user that the token claims to be
+                let token = AccessTokenStore::get(&*self.storage, &jwt.claims.jti, false)
+                    .await?
+                    .filter(|token| token.user_id == jwt.claims.sub)
+                    .ok_or(UserContextError::InvalidToken)?;
 
-                Ok((jwt.claims.sub, permissions))
+                Ok((token.user_id, permissions))
             }
         }
     }

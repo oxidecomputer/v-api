@@ -1521,6 +1521,21 @@ mod tests {
                 other
             ),
         }
+
+        // A correctly signed token that pairs a known token id with a different user must not be
+        // accepted as that user
+        let other_user_token = create_token(
+            &ctx,
+            valid_token_id,
+            TypedUuid::new_v4(),
+            vec!["full".to_string()],
+        )
+        .await;
+        let verification = ctx.get_caller_from_token(Some(&other_user_token)).await;
+        assert!(matches!(
+            verification,
+            Err(VContextCallerError::Caller(UserContextError::InvalidToken))
+        ));
     }
 
     /// Signs a token for a service account and reads it back the way a request would
