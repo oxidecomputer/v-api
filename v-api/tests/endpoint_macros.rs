@@ -62,23 +62,18 @@ mod system {
     }
 }
 
-/// A subset of the system endpoints, as a public, applicant-facing server would register them.
+/// A subset of the system endpoints: magic link client management and login only.
 mod public {
     use super::{Context, Permissions};
     use dropshot::ApiDescription;
-    use v_api::{
-        inject_v_magic_link_login_endpoints, inject_v_self_endpoints,
-        inject_v_well_known_endpoints, v_system_endpoints,
-    };
+    use v_api::{inject_v_magic_link_endpoints, v_system_endpoints};
 
     v_system_endpoints!(Context, Permissions);
 
     pub fn api() -> ApiDescription<Context> {
         let mut api = ApiDescription::new();
 
-        inject_v_well_known_endpoints!(api);
-        inject_v_self_endpoints!(api);
-        inject_v_magic_link_login_endpoints!(api);
+        inject_v_magic_link_endpoints!(api);
 
         api
     }
@@ -165,11 +160,14 @@ fn group_endpoints_register_only_their_group() {
         paths,
         BTreeSet::from(
             [
-                "/.well-known/jwks.json",
-                "/.well-known/openid-configuration",
                 "/login/magic/{channel}/exchange",
                 "/login/magic/{channel}/send",
-                "/self",
+                "/magic/client",
+                "/magic/client/{client_id}",
+                "/magic/client/{client_id}/redirect_uri",
+                "/magic/client/{client_id}/redirect_uri/{redirect_uri_id}",
+                "/magic/client/{client_id}/secret",
+                "/magic/client/{client_id}/secret/{secret_id}",
             ]
             .map(String::from)
         )
