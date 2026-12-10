@@ -34,6 +34,10 @@ use crate::{
     },
 };
 
+/// A marker that is attached to a caller whose credential has no permission boundary. Only
+/// [`UserContext::resolve_caller`] attaches this marker.
+pub(crate) struct UnboundedCredential;
+
 #[derive(Debug)]
 pub enum BasePermissions<T: Permission> {
     Full,
@@ -202,11 +206,15 @@ where
 
         tracing::trace!(token = ?base_permissions, user = ?user_permissions, combined = ?combined_permissions, "Computed caller permissions");
 
-        let caller: Caller<T> = Caller {
+        let mut caller: Caller<T> = Caller {
             principal: Principal::User(info.user.id),
             permissions: combined_permissions.into_iter().collect::<Permissions<T>>(),
             extensions,
         };
+
+        if let BasePermissions::Full = base_permissions {
+            caller.insert(UnboundedCredential);
+        }
 
         tracing::info!(?caller.principal, "Resolved caller");
         tracing::debug!(?caller.permissions, "Caller permissions");
@@ -617,17 +625,24 @@ where
     ) -> ResourceResult<ApiKey<T>, UserContextError> {
         let can_create = caller.can(&VPermission::CreateApiKey(*api_user_id).into());
 
-        // If the user is requesting a token for themselves, they can grant an unbounded token.
-        // If the request is for a different user, then a permission boundary must be provided.
-        let self_token = caller.is(api_user_id);
-        let has_boundary = token.permission_boundary.is_some();
-        let can_grant = token
-            .permission_boundary
-            .as_ref()
-            .is_none_or(|p| caller.can_grant_all(p));
-        let authorized = has_boundary && can_grant || !has_boundary && self_token;
+        let authorized = match &token.permission_boundary {
+            // If we are issuing a new key with a boundary, then any caller
+            // that can cover the permissions in that boundary as well as the
+            // CreateApiKey(_) requirement is authorized
+            Some(boundary) => can_create && caller.can_grant_all(boundary),
+            // If we are issuing a new key without a boundary then the key will
+            // contain the current and future permissions of the given user.
+            // Therefore by definition the only caller that can guarntee to
+            // satisfy this is the caller themselves and only when their
+            // session is unbound.
+            None => {
+                can_create
+                    && caller.is(api_user_id)
+                    && caller.get::<UnboundedCredential>().is_some()
+            }
+        };
 
-        if can_create && authorized {
+        if authorized {
             Ok(ApiKeyStore::upsert(&*self.storage, token).await?)
         } else {
             resource_restricted()
@@ -806,19 +821,11 @@ where
 mod tests {
     //! Tests for the authorization checks in [`UserContext::create_api_user_token`].
     //!
-    //! The guard being verified is:
-    //!
-    //! ```text
-    //! authorized = (has_boundary && caller.can_grant_all(boundary))
-    //!              || (!has_boundary && caller.id == api_user_id)
-    //! create allowed = caller.can(CreateApiKey(api_user_id)) && authorized
-    //! ```
-    //!
-    //! In other words:
     //! - Every explicit boundary must contain only permissions the caller can
     //!   grant, regardless of who the token is for.
     //! - A boundary-less key (which resolves to `BasePermissions::Full` at
-    //!   authentication) may only be created for oneself.
+    //!   authentication) may only be created for oneself, through a credential
+    //!   that also has no boundary.
     //! - `CreateApiKey` authority for the target is always required.
 
     use std::{collections::HashMap, sync::Arc};
@@ -833,7 +840,7 @@ mod tests {
 
     use crate::{context::test_mocks::MockStorage, permissions::VPermission};
 
-    use super::UserContext;
+    use super::{UnboundedCredential, UserContext};
 
     /// Build a `UserContext` whose token store echoes back whatever key is
     /// upserted, so tests can observe the persisted `permission_boundary`.
@@ -971,13 +978,14 @@ mod tests {
     }
 
     /// A user may mint an unbounded (`BasePermissions::Full`) token for
-    /// themselves.
+    /// themselves through a credential that has no boundary.
     #[tokio::test]
     async fn boundaryless_self_token_is_allowed() {
         let ctx = user_context_with_token_store();
         let self_id = TypedUuid::new_v4();
 
-        let caller = make_caller(self_id, vec![VPermission::CreateApiKey(self_id)]);
+        let mut caller = make_caller(self_id, vec![VPermission::CreateApiKey(self_id)]);
+        caller.insert(UnboundedCredential);
         let token = make_key(self_id, None);
 
         let key = ctx
@@ -988,6 +996,34 @@ mod tests {
         assert_eq!(
             key.permission_boundary, None,
             "self-service token should be persisted boundary-less",
+        );
+    }
+
+    /// A bounded credential must not mint an unbounded token, even for its own
+    /// user and even when its boundary covers every permission the user holds
+    /// today. The unbounded key would also carry any permission the user is
+    /// granted later.
+    #[tokio::test]
+    async fn boundaryless_self_token_from_bounded_credential_is_rejected() {
+        let ctx = user_context_with_token_store();
+        let self_id = TypedUuid::new_v4();
+
+        let bounded = make_caller(
+            self_id,
+            vec![
+                VPermission::CreateApiKey(self_id),
+                VPermission::GetApiUser(self_id),
+                VPermission::ManageApiUsersAll,
+            ],
+        );
+        let result = ctx
+            .create_api_user_token(&bounded, make_key(self_id, None), &self_id)
+            .await;
+
+        assert!(
+            result.is_err(),
+            "a bounded credential minted an unbounded key; persisted boundary = {:?}",
+            result.map(|k| k.permission_boundary),
         );
     }
 
