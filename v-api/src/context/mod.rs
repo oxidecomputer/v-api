@@ -421,6 +421,11 @@ where
         self.auth.jwt_signer()
     }
 
+    #[cfg(test)]
+    pub(crate) fn legacy_secret_signer(&self) -> &dyn Sign {
+        self.auth.legacy_secret_signer()
+    }
+
     pub fn public_url(&self) -> &str {
         &self.public_url
     }

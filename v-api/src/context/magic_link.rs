@@ -23,7 +23,7 @@ use v_model::{
 
 use crate::{
     authn::{
-        Sign, SigningKeyError,
+        Sign, SigningKeyError, Verify,
         key::{ApiKeyError, RawKey},
     },
     messenger::{Message, Messenger, MessengerError},
@@ -258,26 +258,6 @@ where
         }
     }
 
-    #[instrument(skip(self))]
-    pub async fn find_client(
-        &self,
-        signature: &str,
-        redirect_uri: &Url,
-    ) -> ResourceResult<MagicLink, StoreError> {
-        let filter = MagicLinkFilter {
-            signature: Some(vec![signature.to_string()]),
-            redirect_uri: Some(vec![redirect_uri.to_string()]),
-            ..Default::default()
-        };
-
-        tracing::debug!(?filter, "Looking up magic link client");
-
-        MagicLinkStore::list(&*self.storage, filter, &ListPagination::latest())
-            .await
-            .map(|mut results| results.pop())
-            .optional()
-    }
-
     pub async fn find_login_attempt(
         &self,
         signature: &str,
@@ -373,34 +353,51 @@ where
         .await?)
     }
 
-    pub async fn complete_login_attempt(
+    pub async fn complete_login_attempt<V>(
         &self,
         attempt_id: TypedUuid<MagicLinkAttemptId>,
-        signature: &str,
-    ) -> ResourceResult<MagicLinkAttempt, MagicLinkTransitionError> {
-        let attempt = MagicLinkAttemptStore::transition(
-            &*self.storage,
-            &attempt_id,
-            signature,
-            MagicLinkAttemptState::Sent,
-            MagicLinkAttemptState::Complete,
-        )
-        .await?;
+        key: &RawKey,
+        verifier: &V,
+    ) -> ResourceResult<MagicLinkAttempt, MagicLinkTransitionError>
+    where
+        V: Verify,
+    {
+        let stored = MagicLinkAttemptStore::get(&*self.storage, &attempt_id)
+            .await
+            .optional()?;
 
-        // If the transition did not return a model then we need to inspect the model and determine
-        // why it failed
-        match attempt {
-            Some(attempt) => Ok(attempt),
-            None => {
-                let attempt = MagicLinkAttemptStore::get(&*self.storage, &attempt_id)
-                    .await
-                    .optional()?;
-
-                resource_error(Self::inspect_failed_transition(
-                    attempt,
+        match key.verify(verifier, stored.nonce_signature.as_bytes()) {
+            Ok(()) => {
+                let signature = stored.nonce_signature.as_str();
+                let attempt = MagicLinkAttemptStore::transition(
+                    &*self.storage,
+                    &attempt_id,
                     signature,
                     MagicLinkAttemptState::Sent,
-                ))
+                    MagicLinkAttemptState::Complete,
+                )
+                .await?;
+
+                // If the transition did not return a model then we need to inspect the model and
+                // determine why it failed
+                match attempt {
+                    Some(attempt) => Ok(attempt),
+                    None => {
+                        let attempt = MagicLinkAttemptStore::get(&*self.storage, &attempt_id)
+                            .await
+                            .optional()?;
+
+                        resource_error(Self::inspect_failed_transition(
+                            attempt,
+                            signature,
+                            MagicLinkAttemptState::Sent,
+                        ))
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::info!(?err, "Nonce does not verify against the stored signature");
+                resource_error(MagicLinkTransitionError::Nonce)
             }
         }
     }
@@ -436,6 +433,7 @@ mod tests {
     use async_trait::async_trait;
     use chrono::{Duration, Utc};
     use newtype_uuid::TypedUuid;
+    use secrecy::ExposeSecret;
     use std::{
         collections::HashMap,
         ops::Add,
@@ -456,9 +454,10 @@ mod tests {
         },
     };
 
-    use super::{MagicLinkContext, MagicLinkMessage, MagicLinkTarget};
+    use super::{MagicLinkContext, MagicLinkMessage, MagicLinkTarget, MagicLinkTransitionError};
+    use crate::endpoints::login::magic_link::CheckMagicLinkClient;
     use crate::{
-        authn::key::{NONCE_SECRET_LEN, RawKey},
+        authn::key::{KEY_SECRET_LEN, NONCE_SECRET_LEN, RawKey},
         context::test_mocks::{MockStorage, mock_context},
         messenger::{Message, Messenger, MessengerError},
         permissions::VPermission,
@@ -696,73 +695,138 @@ mod tests {
     async fn test_complete_transitions_attempt() {
         let storage = Arc::new(MockStorage::new());
         let ctx = mock_context(storage.clone()).await;
-        let signer = ctx.signer();
 
-        let mut storage = MockStorage::new();
-        let mut attempt_store = MockMagicLinkAttemptStore::new();
-        let key_id = Uuid::new_v4();
-        let key = RawKey::generate::<NONCE_SECRET_LEN>(&key_id)
-            .sign(signer)
-            .await
-            .unwrap();
-        let (signature, _key) = (key.signature().to_string(), key.key());
-        let attempt = MagicLinkAttempt {
-            id: TypedUuid::new_v4(),
-            attempt_state: MagicLinkAttemptState::Sent,
-            magic_link_client_id: TypedUuid::new_v4(),
-            recipient: String::new(),
-            medium: String::new(),
-            channel: String::new(),
-            redirect_uri: String::new(),
-            scope: String::new(),
-            nonce_signature: signature,
-            expiration: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
+        // Attempts stored before secrets had their own domain must still complete
+        for signer in [ctx.signer(), ctx.legacy_secret_signer()] {
+            let mut storage = MockStorage::new();
+            let mut attempt_store = MockMagicLinkAttemptStore::new();
+            let key_id = Uuid::new_v4();
+            let key = RawKey::generate::<NONCE_SECRET_LEN>(&key_id)
+                .sign(signer)
+                .await
+                .unwrap();
+            let signature = key.signature().to_string();
+            let raw_key = RawKey::decode::<NONCE_SECRET_LEN>(key.key().expose_secret()).unwrap();
+            let attempt = MagicLinkAttempt {
+                id: TypedUuid::new_v4(),
+                attempt_state: MagicLinkAttemptState::Sent,
+                magic_link_client_id: TypedUuid::new_v4(),
+                recipient: String::new(),
+                medium: String::new(),
+                channel: String::new(),
+                redirect_uri: String::new(),
+                scope: String::new(),
+                nonce_signature: signature,
+                expiration: Utc::now(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
 
-        let attempt_transition = attempt.clone();
-        attempt_store
-            .expect_transition()
-            .returning(move |id, signature, from, _to| {
-                if &attempt_transition.id == id
-                    && attempt_transition.nonce_signature == signature
-                    && attempt_transition.attempt_state == from
-                {
-                    Ok(Some(MagicLinkAttempt {
-                        attempt_state: MagicLinkAttemptState::Complete,
-                        ..attempt_transition.clone()
-                    }))
+            let attempt_transition = attempt.clone();
+            attempt_store
+                .expect_transition()
+                .returning(move |id, signature, from, _to| {
+                    if &attempt_transition.id == id
+                        && attempt_transition.nonce_signature == signature
+                        && attempt_transition.attempt_state == from
+                    {
+                        Ok(Some(MagicLinkAttempt {
+                            attempt_state: MagicLinkAttemptState::Complete,
+                            ..attempt_transition.clone()
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            let attempt_get = attempt.clone();
+            attempt_store.expect_get().returning(move |id| {
+                if &attempt_get.id == id {
+                    Ok(Some(attempt_get.clone()))
                 } else {
                     Ok(None)
                 }
             });
-        let attempt_get = attempt.clone();
-        attempt_store.expect_get().returning(move |id| {
-            if &attempt_get.id == id {
-                Ok(Some(attempt_get.clone()))
-            } else {
-                Ok(None)
-            }
-        });
-        storage.magic_link_attempt_store = Some(Arc::new(attempt_store));
+            storage.magic_link_attempt_store = Some(Arc::new(attempt_store));
 
-        let mlink_ctx = mock_mlink_context(Arc::new(storage));
+            let mlink_ctx = mock_mlink_context(Arc::new(storage));
 
-        let error = mlink_ctx
-            .complete_login_attempt(TypedUuid::new_v4(), &attempt.nonce_signature)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, ResourceError::DoesNotExist));
+            let wrong_key = RawKey::generate::<NONCE_SECRET_LEN>(&key_id);
+            let error = mlink_ctx
+                .complete_login_attempt(attempt.id, &wrong_key, &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ResourceError::InternalError(MagicLinkTransitionError::Nonce)
+            ));
 
-        let transitioned_attempt = mlink_ctx
-            .complete_login_attempt(attempt.id, &attempt.nonce_signature)
-            .await
-            .unwrap();
-        assert_eq!(
-            MagicLinkAttemptState::Complete,
-            transitioned_attempt.attempt_state
-        );
+            let error = mlink_ctx
+                .complete_login_attempt(TypedUuid::new_v4(), &raw_key, &ctx)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ResourceError::DoesNotExist));
+
+            let transitioned_attempt = mlink_ctx
+                .complete_login_attempt(attempt.id, &raw_key, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                MagicLinkAttemptState::Complete,
+                transitioned_attempt.attempt_state
+            );
+        }
+    }
+
+    /// A key is valid for a client when it verifies against one of the client's live secrets. This
+    /// includes secrets stored before secrets had their own domain. Deleted secrets and deleted
+    /// redirect uris are never valid.
+    #[tokio::test]
+    async fn test_client_checks_skip_deleted_entries() {
+        let ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let redirect_uri = "https://example.com/callback";
+        let removed_uri = "https://example.com/removed";
+        let other_key = RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4());
+
+        for (signer, deleted_at, valid) in [
+            (ctx.signer(), None, true),
+            (ctx.legacy_secret_signer(), None, true),
+            (ctx.signer(), Some(Utc::now()), false),
+        ] {
+            let key = RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4())
+                .sign(signer)
+                .await
+                .unwrap();
+            let client_id = TypedUuid::new_v4();
+            let redirect = |uri: &str, deleted_at| MagicLinkRedirectUri {
+                id: TypedUuid::new_v4(),
+                magic_link_client_id: client_id,
+                redirect_uri: uri.to_string(),
+                created_at: Utc::now(),
+                deleted_at,
+            };
+            let client = MagicLink {
+                id: client_id,
+                secrets: vec![MagicLinkSecret {
+                    id: TypedUuid::new_v4(),
+                    magic_link_client_id: client_id,
+                    secret_signature: key.signature().to_string(),
+                    created_at: Utc::now(),
+                    deleted_at,
+                }],
+                redirect_uris: vec![
+                    redirect(redirect_uri, None),
+                    redirect(removed_uri, Some(Utc::now())),
+                ],
+                created_at: Utc::now(),
+                deleted_at: None,
+            };
+            let key = RawKey::decode::<KEY_SECRET_LEN>(key.key().expose_secret()).unwrap();
+
+            assert_eq!(valid, client.is_secret_valid(&key, &ctx));
+            assert!(!client.is_secret_valid(&other_key, &ctx));
+            assert!(client.is_redirect_uri_valid(redirect_uri));
+            assert!(!client.is_redirect_uri_valid(removed_uri));
+        }
     }
 
     fn caller_for_client(client_id: TypedUuid<MagicLinkId>) -> Caller<VPermission> {

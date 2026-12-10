@@ -31,6 +31,7 @@ export type VApiMagicLinkStrategyOptions<Scope extends string = string> = {
   storage: SessionStorage
   /** Base URL of the v-api based service to authenticate against. */
   host: string
+  clientId: string
   clientSecret: string
   channel: string
   linkExpirationTime: number
@@ -61,6 +62,7 @@ export class VApiMagicLinkStrategy<
 
   private readonly storage: SessionStorage
   private readonly host: string
+  private readonly clientId: string
   private readonly clientSecret: string
   private readonly channel: string
   private readonly scope: Scope[]
@@ -91,6 +93,7 @@ export class VApiMagicLinkStrategy<
     this.host = options.host
     this.pendingPath = options.pendingPath
     this.returnPath = options.returnPath
+    this.clientId = options.clientId
     this.clientSecret = options.clientSecret
     this.channel = options.channel
     this.scope = options.scope ?? (['user:info:r'] as Scope[])
@@ -133,6 +136,7 @@ export class VApiMagicLinkStrategy<
         {
           method: 'POST',
           body: {
+            clientId: this.clientId,
             medium: 'email',
             recipient: email,
             redirectUri: redirectUri.toString(),

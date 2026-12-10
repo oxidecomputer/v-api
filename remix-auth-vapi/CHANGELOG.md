@@ -2,6 +2,9 @@
 
 ## Unreleased changes
 
+- **Breaking:** `VApiMagicLinkStrategy` requires a `clientId` option. The magic link client id is
+  sent with every send request.
+
 ## v0.1.2 - 2026-09-16
 
 - Update dependency eslint to v10.10.0 ([#610](https://github.com/oxidecomputer/v-api/pull/610))
