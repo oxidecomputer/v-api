@@ -16,9 +16,10 @@ use tracing::instrument;
 use url::Url;
 use uuid::Uuid;
 use v_model::{
-    MagicLink, MagicLinkAttemptId,
+    MagicLink, MagicLinkAttemptId, MagicLinkId,
     permissions::PermissionStorage,
     schema_ext::{MagicLinkAttemptState, MagicLinkMedium},
+    storage::StoreError,
 };
 
 use crate::{
@@ -46,6 +47,7 @@ pub struct MagicLinkPath {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MagicLinkSendRequest {
+    client_id: TypedUuid<MagicLinkId>,
     medium: MagicLinkMedium,
     secret: OpenApiSecretString,
     recipient: String,
@@ -75,6 +77,7 @@ where
     Ok(HttpResponseOk(
         magic_link_send_op_inner(
             ctx,
+            body.client_id,
             body.medium,
             &path.channel,
             body.secret,
@@ -91,6 +94,7 @@ where
 #[instrument(skip(ctx, secret, recipient, redirect_uri))]
 async fn magic_link_send_op_inner<T>(
     ctx: &VContext<T>,
+    client_id: TypedUuid<MagicLinkId>,
     medium: MagicLinkMedium,
     channel: &str,
     secret: OpenApiSecretString,
@@ -122,12 +126,15 @@ where
         tracing::info!(?err, "Request supplied malformed secret");
         bad_request("Malformed secret".to_string())
     })?;
-    let signed_key = key.sign(ctx.signer()).await.map_err(to_internal_error)?;
-
     let client = ctx
         .magic_link
-        .find_client(signed_key.signature(), &redirect_uri)
+        .get_magic_link(&ctx.builtin_registration_user(), &client_id)
         .await?;
+
+    let client = (client.is_secret_valid(&key, ctx)
+        && client.is_redirect_uri_valid(redirect_uri.as_str()))
+    .then_some(client)
+    .ok_or(ResourceError::<StoreError>::DoesNotExist)?;
 
     tracing::debug!(id = ?client.id, "Acquired magic link client");
 
@@ -210,18 +217,10 @@ where
     // Any caller may consume a magic link by supplying the attempt secret
     let key = RawKey::decode::<NONCE_SECRET_LEN>(body.secret.0.expose_secret())
         .map_err(to_internal_error)?;
-    let signed_key = key.sign(ctx.signer()).await.unwrap();
-
-    let recipient_signature = ctx
-        .signer()
-        .sign(body.recipient.as_bytes())
-        .await
-        .map(|bytes| hex::encode(&bytes))
-        .map_err(to_internal_error)?;
 
     let attempt = ctx
         .magic_link
-        .complete_login_attempt(body.attempt_id, signed_key.signature())
+        .complete_login_attempt(body.attempt_id, &key, ctx)
         .await
         .map_err(|err| match err {
             ResourceError::InternalError(MagicLinkTransitionError::State(
@@ -235,7 +234,11 @@ where
 
     // Verify that the submitted recipient email address matches the one that this attempt was
     // generated for
-    if attempt.recipient == recipient_signature {
+    let recipient_signature = hex::decode(&attempt.recipient).unwrap_or_default();
+    if ctx
+        .verify(body.recipient.as_bytes(), &recipient_signature)
+        .verified
+    {
         // Register this user as an API user if needed
         let (api_user_info, api_user_provider) = ctx
             .register_api_user(
@@ -329,7 +332,11 @@ impl CheckMagicLinkClient for MagicLink {
     where
         T: Verify,
     {
-        for secret in &self.secrets {
+        for secret in self
+            .secrets
+            .iter()
+            .filter(|secret| secret.deleted_at.is_none())
+        {
             match key.verify(verifier, secret.secret_signature.as_bytes()) {
                 Ok(_) => return true,
                 Err(err) => {
@@ -345,7 +352,10 @@ impl CheckMagicLinkClient for MagicLink {
         tracing::trace!(?redirect_uri, valid_uris = ?self.redirect_uris, "Checking redirect uri against list of valid uris");
         super::is_redirect_uri_valid(
             redirect_uri,
-            self.redirect_uris.iter().map(|r| r.redirect_uri.as_str()),
+            self.redirect_uris
+                .iter()
+                .filter(|r| r.deleted_at.is_none())
+                .map(|r| r.redirect_uri.as_str()),
         )
     }
 }

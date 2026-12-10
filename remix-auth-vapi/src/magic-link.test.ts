@@ -17,6 +17,7 @@ const HOST = 'http://vapi.test'
 
 type TestUser = { id: string; email: string; token: string; returnTo?: string }
 type MagicLinkSendRequestBody = {
+  client_id: string
   medium: 'email'
   recipient: string
   secret: string
@@ -35,6 +36,7 @@ function buildStrategy(
     {
       storage: createMemorySessionStorage(),
       host: HOST,
+      clientId: 'client-id',
       clientSecret: 'client-secret',
       channel: 'login',
       linkExpirationTime: 600,
@@ -121,6 +123,7 @@ describe('VApiMagicLinkStrategy', () => {
     expect(response.status).toBe(302)
     expect(response.headers.get('Location')).toBe('/login?email=sent')
     expect(sentBody).toMatchObject({
+      client_id: 'client-id',
       medium: 'email',
       recipient: 'user@example.com',
       secret: 'client-secret',
@@ -145,6 +148,7 @@ describe('VApiMagicLinkStrategy', () => {
       {
         storage,
         host: HOST,
+        clientId: 'client-id',
         clientSecret: 'client-secret',
         channel: 'login',
         linkExpirationTime: 600,
@@ -221,6 +225,7 @@ describe('VApiMagicLinkStrategy', () => {
       {
         storage,
         host: HOST,
+        clientId: 'client-id',
         clientSecret: 'client-secret',
         channel: 'login',
         linkExpirationTime: 600,
@@ -252,6 +257,7 @@ describe('VApiMagicLinkStrategy', () => {
       {
         storage,
         host: HOST,
+        clientId: 'client-id',
         clientSecret: 'client-secret',
         channel: 'login',
         linkExpirationTime: 600,
@@ -281,6 +287,7 @@ describe('VApiMagicLinkStrategy', () => {
       {
         storage,
         host: HOST,
+        clientId: 'client-id',
         clientSecret: 'client-secret',
         channel: 'login',
         linkExpirationTime: 600,
@@ -313,6 +320,7 @@ describe('VApiMagicLinkStrategy', () => {
       {
         storage,
         host: HOST,
+        clientId: 'client-id',
         clientSecret: 'client-secret',
         channel: 'login',
         linkExpirationTime: 600,

@@ -12,7 +12,7 @@ use v_model::permissions::{Caller, Principal};
 use crate::{
     ApiContext,
     authn::{
-        AuthError, AuthToken, Sign, Signer, VerificationResult, Verifier, Verify,
+        AuthError, AuthToken, Sign, Signer, SigningKeyError, VerificationResult, Verifier, Verify,
         jwt::{JwtSigner, JwtSignerError},
     },
     config::JwtConfig,
@@ -23,11 +23,27 @@ use crate::{
     permissions::{VAppPermission, VPermission},
 };
 
+/// Secrets are signed with this prefix. A JWT signing input holds only base64url characters and
+/// periods, so it can never begin with this prefix. A secret signature can therefore never be used
+/// as a JWT signature.
+const SECRET_DOMAIN: &[u8] = b"v-api-secret\0";
+
+/// Signs messages within the secret domain.
+struct SecretSigner(Arc<Signer>);
+
+#[async_trait]
+impl Sign for SecretSigner {
+    async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SigningKeyError> {
+        self.0.sign(&[SECRET_DOMAIN, message].concat()).await
+    }
+}
+
 pub struct AuthContext<T> {
     unauthenticated_caller: Caller<T>,
     registration_caller: Caller<T>,
     jwt: JwtContext,
     secrets: SecretContext,
+    secret_signer: SecretSigner,
     oauth_providers: HashMap<OAuthProviderName, Box<dyn OAuthProviderFn>>,
 }
 
@@ -84,6 +100,7 @@ where
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(Box::new)?,
             },
+            secret_signer: SecretSigner(signers[0].clone()),
             secrets: SecretContext { signers, verifiers },
             oauth_providers: HashMap::new(),
         })
@@ -127,6 +144,13 @@ where
     }
 
     pub fn signer(&self) -> &dyn Sign {
+        &self.secret_signer
+    }
+
+    /// Signs without the secret domain. Tests use this to create secrets as they were stored before
+    /// secrets had their own domain.
+    #[cfg(test)]
+    pub(crate) fn legacy_secret_signer(&self) -> &dyn Sign {
         &*self.secrets.signers[0]
     }
 
@@ -173,10 +197,14 @@ where
 {
     fn verify(&self, message: &[u8], signature: &[u8]) -> VerificationResult {
         let mut combined_result = VerificationResult::default();
+        let separated = [SECRET_DOMAIN, message].concat();
         for verifier in self.verifiers() {
-            let mut result = verifier.verify(message, signature);
-            combined_result.verified = combined_result.verified || result.verified;
-            combined_result.errors.append(&mut result.errors);
+            // Secrets signed before secrets had their own domain are verified without it
+            for message in [separated.as_slice(), message] {
+                let mut result = verifier.verify(message, signature);
+                combined_result.verified = combined_result.verified || result.verified;
+                combined_result.errors.append(&mut result.errors);
+            }
         }
 
         combined_result
@@ -231,5 +259,30 @@ mod tests {
         let signature = ctx.signer().sign(&data).await.unwrap();
         let verification = ctx.verify(&data, &signature);
         assert!(verification.verified);
+    }
+
+    /// A secret signature never verifies over the bare message, so it can never stand in for a
+    /// JWT signature. Signatures made before secrets had their own domain still verify.
+    #[tokio::test]
+    async fn test_secret_signatures_are_domain_separated() {
+        let MockKey { signer, verifier } = mock_key("test");
+        let ctx = AuthContext::<VPermission>::new(
+            JwtConfig {
+                default_expiration: 5000,
+            },
+            JwkSet { keys: vec![] },
+            vec![signer.resolve_signer(None).unwrap()],
+            vec![verifier.resolve_verifier(None).await.unwrap()],
+            vec![],
+        )
+        .unwrap();
+
+        let data = b"header.claims";
+        let secret_signature = ctx.signer().sign(data).await.unwrap();
+        assert!(!ctx.verifiers()[0].verify(data, &secret_signature).verified);
+        assert!(ctx.verify(data, &secret_signature).verified);
+
+        let legacy_signature = ctx.legacy_secret_signer().sign(data).await.unwrap();
+        assert!(ctx.verify(data, &legacy_signature).verified);
     }
 }
