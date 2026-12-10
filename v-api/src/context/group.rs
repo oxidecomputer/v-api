@@ -3,9 +3,11 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use newtype_uuid::TypedUuid;
+use schemars::JsonSchema;
+use serde::Serialize;
 use std::sync::Arc;
 use v_model::{
-    AccessGroup, AccessGroupId, NewAccessGroup,
+    AccessGroup, AccessGroupId, Mapper, NewAccessGroup, UserId,
     permissions::{Caller, PermissionStorage, Permissions},
     storage::{AccessGroupFilter, AccessGroupStore, ListPagination, StoreError},
 };
@@ -15,6 +17,15 @@ use crate::{
     permissions::{VAppPermission, VPermission},
     response::{OptionalResource, ResourceResult, resource_conflict, resource_restricted},
 };
+
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum GroupMembershipGrant {
+    /// Existing users with the email were added to the group
+    Added { user_ids: Vec<TypedUuid<UserId>> },
+    /// No user has the email yet. The mapper adds the first user to log in with it.
+    Pending { mapper: Mapper },
+}
 
 /// A change to a stored group. Each kind of change carries what is needed to check the caller's
 /// authority to make it.
@@ -535,5 +546,257 @@ mod tests {
             .add_permission_to_group(&manager, &group.id, VPermission::CreateMapper)
             .await;
         assert!(matches!(conflict, Err(ResourceError::Conflict)));
+    }
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use chrono::Utc;
+    use newtype_uuid::TypedUuid;
+    use std::{collections::BTreeSet, sync::Arc};
+    use v_model::{
+        AccessGroup, AccessGroupSource, ApiUser, ApiUserInfo, ApiUserProvider, Mapper,
+        MapperSource, NewMapper, Permissions, UserId,
+        permissions::Caller,
+        storage::{
+            MockAccessGroupStore, MockApiUserProviderStore, MockApiUserStore, MockMapperStore,
+        },
+    };
+
+    use super::GroupMembershipGrant;
+    use crate::{
+        context::test_mocks::{MockStorage, mock_context},
+        permissions::VPermission,
+        response::ResourceError,
+    };
+
+    fn group(permissions: Vec<VPermission>) -> AccessGroup<VPermission> {
+        AccessGroup {
+            id: TypedUuid::new_v4(),
+            name: "friends".to_string(),
+            permissions: permissions.into(),
+            source: AccessGroupSource::Dynamic,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+            generation: 0,
+        }
+    }
+
+    fn manager(group: &AccessGroup<VPermission>) -> Caller<VPermission> {
+        Permissions::from(vec![
+            VPermission::GetGroup(group.id),
+            VPermission::ManageGroupMembership(group.id),
+        ])
+        .into()
+    }
+
+    fn provider(user_id: TypedUuid<UserId>) -> ApiUserProvider {
+        ApiUserProvider {
+            id: TypedUuid::new_v4(),
+            user_id,
+            provider: "google".to_string(),
+            provider_id: "1".to_string(),
+            emails: vec!["user@example.com".to_string()],
+            display_names: vec![],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        }
+    }
+
+    fn user(
+        id: TypedUuid<UserId>,
+        groups: BTreeSet<TypedUuid<v_model::AccessGroupId>>,
+    ) -> ApiUserInfo<VPermission> {
+        ApiUserInfo {
+            user: ApiUser {
+                id,
+                permissions: Permissions::new(),
+                groups,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                deleted_at: None,
+                generation: 0,
+            },
+            email: None,
+            providers: vec![],
+        }
+    }
+
+    fn stored_mapper(new: &NewMapper) -> Mapper {
+        Mapper {
+            id: new.id,
+            name: new.name.clone(),
+            rule: new.rule.clone(),
+            activations: new.activations,
+            max_activations: new.max_activations,
+            source: MapperSource::Dynamic,
+            depleted_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        }
+    }
+
+    /// Storage holding `group`, the given providers, and active mappers. Stores left as None
+    /// panic when used.
+    fn storage(
+        group: &AccessGroup<VPermission>,
+        providers: Option<Vec<ApiUserProvider>>,
+        mappers: Option<Vec<Mapper>>,
+    ) -> MockStorage {
+        let mut storage = MockStorage::new();
+
+        let stored = group.clone();
+        let mut group_store = MockAccessGroupStore::new();
+        group_store
+            .expect_get()
+            .returning(move |_, _| Ok(Some(stored.clone())));
+        storage.access_group_store = Some(Arc::new(group_store));
+
+        if let Some(providers) = providers {
+            let mut provider_store = MockApiUserProviderStore::new();
+            provider_store
+                .expect_list()
+                .returning(move |_, _| Ok(providers.clone()));
+            storage.api_user_provider_store = Some(Arc::new(provider_store));
+        }
+
+        if let Some(mappers) = mappers {
+            let mut mapper_store = MockMapperStore::new();
+            mapper_store
+                .expect_list()
+                .returning(move |_, _| Ok(mappers.clone()));
+            mapper_store
+                .expect_upsert()
+                .returning(|new| Ok(stored_mapper(new)));
+            storage.mapper_store = Some(Arc::new(mapper_store));
+        }
+
+        storage
+    }
+
+    #[tokio::test]
+    async fn existing_user_is_added_to_group() {
+        let group = group(vec![]);
+        let user_id = TypedUuid::new_v4();
+
+        let mut storage = storage(&group, None, None);
+        let mut provider_store = MockApiUserProviderStore::new();
+        provider_store
+            .expect_list()
+            .withf(|filter, _| {
+                filter.email == Some(vec!["user@example.com".to_string()])
+                    && filter.provider.is_none()
+            })
+            .returning(move |_, _| Ok(vec![provider(user_id)]));
+        storage.api_user_provider_store = Some(Arc::new(provider_store));
+
+        let mut user_store = MockApiUserStore::new();
+        user_store
+            .expect_get()
+            .returning(move |id, _| Ok(Some(user(*id, BTreeSet::new()))));
+        user_store
+            .expect_update()
+            .withf(move |update, _| update.groups.contains(&group.id))
+            .returning(move |update, _| Ok(Some(user(update.id, update.groups))));
+        storage.api_user_store = Some(Arc::new(user_store));
+
+        let ctx = mock_context(Arc::new(storage)).await;
+        let grant = ctx
+            .grant_group_membership(&manager(&group), &group.id, "user@example.com")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            GroupMembershipGrant::Added {
+                user_ids: vec![user_id]
+            },
+            grant
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_email_creates_single_use_mapper() {
+        let group = group(vec![]);
+        let ctx = mock_context(Arc::new(storage(&group, Some(vec![]), Some(vec![])))).await;
+
+        let grant = ctx
+            .grant_group_membership(&manager(&group), &group.id, "user@example.com")
+            .await
+            .unwrap();
+
+        let GroupMembershipGrant::Pending { mapper } = grant else {
+            panic!("Expected a pending grant, found {grant:?}");
+        };
+        assert_eq!(
+            serde_json::json!({
+                "rule": "email_address",
+                "email": "user@example.com",
+                "groups": ["friends"],
+            }),
+            mapper.rule
+        );
+        assert_eq!(Some(0), mapper.activations);
+        assert_eq!(Some(1), mapper.max_activations);
+    }
+
+    #[tokio::test]
+    async fn active_mapper_for_same_email_is_reused() {
+        let group = group(vec![]);
+        let existing = stored_mapper(&NewMapper {
+            id: TypedUuid::new_v4(),
+            name: "existing".to_string(),
+            rule: serde_json::json!({
+                "rule": "email_address",
+                "email": "user@example.com",
+                "groups": [group.name],
+            }),
+            activations: Some(0),
+            max_activations: Some(1),
+        });
+
+        let mut storage = storage(&group, Some(vec![]), None);
+        let returned = existing.clone();
+        let mut mapper_store = MockMapperStore::new();
+        mapper_store
+            .expect_list()
+            .returning(move |_, _| Ok(vec![returned.clone()]));
+        mapper_store.expect_upsert().never();
+        storage.mapper_store = Some(Arc::new(mapper_store));
+
+        let ctx = mock_context(Arc::new(storage)).await;
+        let grant = ctx
+            .grant_group_membership(&manager(&group), &group.id, "user@example.com")
+            .await
+            .unwrap();
+
+        assert_eq!(GroupMembershipGrant::Pending { mapper: existing }, grant);
+    }
+
+    #[tokio::test]
+    async fn managing_another_group_is_restricted() {
+        let group = group(vec![]);
+        let other = self::group(vec![]);
+        let ctx = mock_context(Arc::new(storage(&group, None, None))).await;
+
+        let result = ctx
+            .grant_group_membership(&manager(&other), &group.id, "user@example.com")
+            .await;
+
+        assert!(matches!(result, Err(ResourceError::Restricted)));
+    }
+
+    #[tokio::test]
+    async fn group_permissions_the_caller_lacks_are_restricted() {
+        let group = group(vec![VPermission::CreateMapper]);
+        let ctx = mock_context(Arc::new(storage(&group, None, None))).await;
+
+        let result = ctx
+            .grant_group_membership(&manager(&group), &group.id, "user@example.com")
+            .await;
+
+        assert!(matches!(result, Err(ResourceError::Restricted)));
     }
 }

@@ -172,6 +172,30 @@ where
         }
     }
 
+    /// Stores a mapper without authorizing the caller. Callers must authorize everything the
+    /// rule grants.
+    pub(crate) async fn add_mapper_unchecked(
+        &self,
+        new_mapper: &NewMapper,
+    ) -> Result<Mapper, StoreError> {
+        MapperStore::upsert(&*self.storage, new_mapper).await
+    }
+
+    /// Finds a stored mapper with exactly this rule that can still activate
+    pub(crate) async fn find_active_mapper(
+        &self,
+        rule: &Value,
+    ) -> Result<Option<Mapper>, StoreError> {
+        Ok(MapperStore::list(
+            &*self.storage,
+            MapperFilter::default().depleted(false),
+            &ListPagination::unlimited(),
+        )
+        .await?
+        .into_iter()
+        .find(|mapper| &mapper.rule == rule))
+    }
+
     pub async fn remove_mapper(
         &self,
         caller: &Caller<T>,
