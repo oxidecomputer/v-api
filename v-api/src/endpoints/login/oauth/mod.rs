@@ -14,13 +14,17 @@ use reqwest::Request;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::fmt::{Debug, Display};
+use std::{
+    fmt::{Debug, Display},
+    sync::Arc,
+};
 use thiserror::Error;
 use tracing::instrument;
 use v_model::{OAuthClient, OAuthClientId};
 
 use crate::{
     authn::{Verify, key::RawKey},
+    mapper::IdentityResolver,
     secrets::OpenApiSecretString,
 };
 
@@ -80,6 +84,11 @@ pub trait OAuthProvider: ExtractUserInfo + Debug + Send + Sync {
     /// to the remote provider during the authorization code exchange. Note: clients
     /// calling v-api are always required to use PKCE regardless of this setting.
     fn supports_pkce(&self) -> bool;
+
+    /// The resolver that turns account handles on this provider into stable account ids
+    fn identity_resolver(&self) -> Option<Arc<dyn IdentityResolver>> {
+        None
+    }
 
     fn as_web_client(&self) -> Result<WebClient, OAuthProviderError> {
         match self.authz_code_flow_info() {

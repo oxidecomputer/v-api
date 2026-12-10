@@ -5,15 +5,17 @@
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::json;
 
-use crate::endpoints::login::{ExternalUserId, UserInfo};
+use crate::endpoints::login::{ExternalUserId, UserInfo, oauth::OAuthProviderName};
 
-use super::{MapperRule, MappingGrants};
+use super::{IdentityLookup, MapperRule, MappingGrants};
 
-/// Adds a user with a specific GitHub username to a set of groups.
+/// Adds a user with a specific GitHub account to a set of groups. A GitHub login can be renamed
+/// and later claimed by another account, so the rule also pins the account's numeric id.
 pub struct GitHubUsernameMapper {
     github_username: String,
+    github_id: String,
     grants: MappingGrants,
 }
 
@@ -21,14 +23,7 @@ pub struct GitHubUsernameMapper {
 #[serde(deny_unknown_fields)]
 pub struct GitHubUsernameMapperData {
     github_username: String,
-    groups: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-pub struct GitHubUsernameMapperDataV1 {
-    github_username: String,
-    permissions: Option<Value>,
-    #[serde(default)]
+    github_id: String,
     groups: Vec<String>,
 }
 
@@ -36,19 +31,36 @@ impl GitHubUsernameMapper {
     pub fn new(data: GitHubUsernameMapperData) -> Self {
         Self {
             github_username: data.github_username,
+            github_id: data.github_id,
             grants: MappingGrants {
                 groups: data.groups,
             },
         }
     }
+}
 
-    pub fn from_v1(data: GitHubUsernameMapperDataV1) -> Self {
-        Self {
-            github_username: data.github_username,
-            grants: MappingGrants {
-                groups: data.groups,
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmittedGitHubUsernameRule {
+    github_username: String,
+    groups: Vec<String>,
+}
+
+impl SubmittedGitHubUsernameRule {
+    /// Returns the lookup that assigns a GitHub account id to this rule
+    pub fn identity_lookup(self) -> IdentityLookup {
+        IdentityLookup::new(
+            OAuthProviderName::GitHub,
+            self.github_username,
+            move |identity| {
+                json!({
+                    "rule": "github_username",
+                    "github_username": identity.handle,
+                    "github_id": identity.id,
+                    "groups": self.groups,
+                })
             },
-        }
+        )
     }
 }
 
@@ -58,10 +70,10 @@ impl MapperRule for GitHubUsernameMapper {
         &self.grants
     }
 
-    /// Only a GitHub login can match. Display names from other providers are freely editable by
-    /// their owners, so they say nothing about who holds a GitHub username.
+    /// Only a GitHub login for the pinned account id can match. Display names from other providers
+    /// are freely editable by their owners, so they say nothing about who holds a GitHub username.
     async fn matches(&self, user: &UserInfo) -> bool {
-        matches!(user.external_id, ExternalUserId::GitHub(_))
+        matches!(&user.external_id, ExternalUserId::GitHub(id) if id == &self.github_id)
             && user
                 .display_name
                 .as_ref()
@@ -73,17 +85,20 @@ impl MapperRule for GitHubUsernameMapper {
 #[cfg(test)]
 mod tests {
     use crate::{
-        endpoints::login::{ExternalUserId, UserInfo},
-        mapper::MapperRule,
+        endpoints::login::{ExternalUserId, UserInfo, oauth::OAuthProviderName},
+        mapper::{DefaultMappingEngine, MapperRule, MappingEngine, ResolvedIdentity},
     };
+
+    use serde_json::json;
 
     use super::{GitHubUsernameMapper, GitHubUsernameMapperData};
 
-    /// A mapper configured to trust the GitHub username "trusted-dev", granting the
-    /// `GetMappersAll` permission and membership in the "contributors" group.
+    /// A mapper configured to trust the GitHub account "trusted-dev" with id 1001, granting
+    /// membership in the "contributors" group.
     fn trusted_dev_mapper() -> GitHubUsernameMapper {
         GitHubUsernameMapper::new(GitHubUsernameMapperData {
             github_username: "trusted-dev".to_string(),
+            github_id: "1001".to_string(),
             groups: vec!["contributors".to_string()],
         })
     }
@@ -105,10 +120,62 @@ mod tests {
 
         assert!(
             mapper
-                .matches(&user(ExternalUserId::GitHub("trusted-dev".to_string())))
+                .matches(&user(ExternalUserId::GitHub("1001".to_string())))
                 .await
         );
         assert_eq!(vec!["contributors".to_string()], mapper.grants().groups);
+    }
+
+    /// A rule that names only a login asks for a GitHub lookup. Pinning it produces a rule that
+    /// matches only the resolved account.
+    #[tokio::test]
+    async fn login_only_rule_is_pinned_to_the_resolved_account() {
+        let lookup = DefaultMappingEngine
+            .identity_lookup(&json!({ "rule": "github_username", "github_username": "Trusted-Dev", "groups": ["contributors"] }),
+        )
+        .unwrap();
+        assert_eq!(&OAuthProviderName::GitHub, lookup.provider());
+        assert_eq!("Trusted-Dev", lookup.handle());
+
+        let rule = lookup.assign(ResolvedIdentity {
+            id: "1001".to_string(),
+            handle: "trusted-dev".to_string(),
+        });
+        let mapper = DefaultMappingEngine.create_mapping(&rule).unwrap();
+
+        assert!(
+            mapper
+                .matches(&user(ExternalUserId::GitHub("1001".to_string())))
+                .await
+        );
+        assert!(
+            !mapper
+                .matches(&user(ExternalUserId::GitHub("2002".to_string())))
+                .await
+        );
+    }
+
+    /// Rules that already pin an account id and rules of other types need no lookup.
+    #[test]
+    fn other_rules_need_no_lookup() {
+        for rule in [
+            json!({ "rule": "github_username", "github_username": "a", "github_id": "1", "groups": ["a"] }),
+            json!({ "rule": "email_domain", "domain": "example.com", "groups": ["a"] }),
+        ] {
+            assert!(
+                DefaultMappingEngine.identity_lookup(&rule).is_none(),
+                "{rule}"
+            );
+        }
+    }
+
+    /// The trusted account renames itself and an attacker claims the released "trusted-dev"
+    /// login with a different GitHub account. The attacker's account id does not match.
+    #[tokio::test]
+    async fn reclaimed_username_must_not_match() {
+        let attacker = user(ExternalUserId::GitHub("2002".to_string()));
+
+        assert!(!trusted_dev_mapper().matches(&attacker).await);
     }
 
     /// An attacker with a free Google account sets the account's freely editable
