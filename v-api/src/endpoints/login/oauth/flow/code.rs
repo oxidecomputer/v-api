@@ -17,7 +17,7 @@ use oauth2::{
 };
 
 use schemars::JsonSchema;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt::Debug, ops::Add};
@@ -34,7 +34,7 @@ use super::error::{OAuthErrorCode, OAuthErrorResponse};
 use super::{UpstreamTokens, requested_scope, token_response};
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
-    authn::key::RawKey,
+    authn::key::{KEY_SECRET_LEN, RawKey},
     context::{ApiContext, VContext},
     endpoints::login::{
         LoginError, UserInfo,
@@ -823,14 +823,15 @@ where
             None,
         ))
     } else if let Some(client_secret) = client_secret {
-        let client_secret = RawKey::try_from(client_secret).map_err(|err| {
-            tracing::warn!(?err, "Failed to parse OAuth client secret");
+        let client_secret = RawKey::decode::<KEY_SECRET_LEN>(client_secret.expose_secret())
+            .map_err(|err| {
+                tracing::warn!(?err, "Failed to parse OAuth client secret");
 
-            OAuthErrorResponse::new(
-                OAuthErrorCode::InvalidRequest,
-                Some("Malformed client secret"),
-            )
-        })?;
+                OAuthErrorResponse::new(
+                    OAuthErrorCode::InvalidRequest,
+                    Some("Malformed client secret"),
+                )
+            })?;
 
         tracing::debug!("Constructed client secret");
 
@@ -1016,7 +1017,7 @@ mod tests {
     use crate::{
         authn::{
             jwt::{Jwt, UserClaims},
-            key::RawKey,
+            key::{KEY_SECRET_LEN, RawKey},
         },
         context::{
             VContext,
@@ -1141,7 +1142,7 @@ mod tests {
     async fn mock_client() -> (VContext<VPermission>, OAuthClient, SecretString) {
         let ctx = mock_context(Arc::new(MockStorage::new())).await;
         let client_id = TypedUuid::new_v4();
-        let key = RawKey::generate::<8>(&Uuid::new_v4())
+        let key = RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4())
             .sign(ctx.signer())
             .await
             .unwrap();
@@ -1856,12 +1857,8 @@ mod tests {
             .await
             .unwrap();
 
-        let invalid_secret = RawKey::generate::<8>(&Uuid::new_v4())
-            .sign(ctx.signer())
-            .await
-            .unwrap()
-            .signature()
-            .to_string();
+        let invalid_secret =
+            hex::encode(RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4()).expose_secret());
 
         assert_eq!(
             OAuthErrorCode::InvalidRequest,

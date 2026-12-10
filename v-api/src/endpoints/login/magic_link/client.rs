@@ -16,7 +16,7 @@ use v_model::{
 
 use crate::{
     VContext,
-    authn::key::RawKey,
+    authn::key::{KEY_SECRET_LEN, RawKey},
     context::{ApiContext, VContextWithCaller, magic_link::MagicLinkError},
     permissions::{VAppPermission, VPermission},
     response::ResourceError,
@@ -138,7 +138,7 @@ where
     T: VAppPermission + PermissionStorage,
 {
     let id = TypedUuid::new_v4();
-    let secret = RawKey::generate::<24>(id.as_untyped_uuid())
+    let secret = RawKey::generate::<KEY_SECRET_LEN>(id.as_untyped_uuid())
         .sign(ctx.signer())
         .await
         .map_err(to_internal_error)?;
@@ -246,6 +246,7 @@ mod tests {
     use chrono::Utc;
     use mockall::predicate::eq;
     use newtype_uuid::TypedUuid;
+    use secrecy::ExposeSecret;
     use v_model::{
         ApiUser, ApiUserInfo, MagicLink, MagicLinkSecret,
         permissions::{Caller, Principal},
@@ -253,7 +254,7 @@ mod tests {
     };
 
     use crate::{
-        authn::key::RawKey,
+        authn::key::{KEY_SECRET_LEN, RawKey},
         context::test_mocks::{MockStorage, mock_context},
         endpoints::login::magic_link::{
             CheckMagicLinkClient,
@@ -370,7 +371,7 @@ mod tests {
             .secrets
             .push(last_stored_secret.lock().unwrap().clone().unwrap());
 
-        let key = RawKey::try_from(&secret.key.0).unwrap();
+        let key = RawKey::decode::<KEY_SECRET_LEN>(secret.key.0.expose_secret()).unwrap();
 
         assert!(client.is_secret_valid(&key, &ctx))
     }

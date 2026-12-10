@@ -23,7 +23,10 @@ use v_model::{
 
 use crate::{
     ApiContext, VContext,
-    authn::{Verify, key::RawKey},
+    authn::{
+        Verify,
+        key::{KEY_SECRET_LEN, NONCE_SECRET_LEN, RawKey},
+    },
     context::magic_link::{MagicLinkSendError, MagicLinkTransitionError},
     email::email_domain,
     endpoints::login::{ExternalUserId, UserInfo, oauth::flow::token_response},
@@ -115,7 +118,7 @@ where
     }
 
     // Any caller may create a magic link attempt by supplying the clients secret
-    let key = RawKey::try_from(secret.0.expose_secret()).map_err(|err| {
+    let key = RawKey::decode::<KEY_SECRET_LEN>(secret.0.expose_secret()).map_err(|err| {
         tracing::info!(?err, "Request supplied malformed secret");
         bad_request("Malformed secret".to_string())
     })?;
@@ -128,7 +131,7 @@ where
 
     tracing::debug!(id = ?client.id, "Acquired magic link client");
 
-    let key = RawKey::generate::<8>(&Uuid::new_v4());
+    let key = RawKey::generate::<NONCE_SECRET_LEN>(&Uuid::new_v4());
     let attempt = ctx
         .magic_link
         .send_login_attempt(
@@ -205,11 +208,7 @@ where
     }
 
     // Any caller may consume a magic link by supplying the attempt secret
-    let key: RawKey = body
-        .secret
-        .0
-        .expose_secret()
-        .try_into()
+    let key = RawKey::decode::<NONCE_SECRET_LEN>(body.secret.0.expose_secret())
         .map_err(to_internal_error)?;
     let signed_key = key.sign(ctx.signer()).await.unwrap();
 

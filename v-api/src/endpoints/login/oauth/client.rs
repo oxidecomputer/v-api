@@ -17,7 +17,10 @@ use v_model::{
 
 use crate::{
     VContext,
-    authn::{client_key::SubmittedJwk, key::RawKey},
+    authn::{
+        client_key::SubmittedJwk,
+        key::{KEY_SECRET_LEN, RawKey},
+    },
     context::{ApiContext, VContextWithCaller, oauth::OAuthError},
     permissions::{VAppPermission, VPermission},
     response::{ResourceError, bad_request, forbidden},
@@ -379,7 +382,7 @@ where
     T: VAppPermission + PermissionStorage,
 {
     let id = TypedUuid::new_v4();
-    let secret = RawKey::generate::<24>(id.as_untyped_uuid())
+    let secret = RawKey::generate::<KEY_SECRET_LEN>(id.as_untyped_uuid())
         .sign(ctx.signer())
         .await
         .map_err(to_internal_error)?;
@@ -488,6 +491,7 @@ mod tests {
     use http::StatusCode;
     use mockall::predicate::eq;
     use newtype_uuid::TypedUuid;
+    use secrecy::ExposeSecret;
     use serde_json::json;
     use v_model::{
         ApiUser, ApiUserInfo, NewOAuthClientKey, NewServiceAccount, OAuthClient, OAuthClientId,
@@ -503,7 +507,7 @@ mod tests {
     };
 
     use crate::{
-        authn::key::RawKey,
+        authn::key::{KEY_SECRET_LEN, RawKey},
         context::test_mocks::{MockStorage, mock_context},
         endpoints::login::oauth::{
             CheckOAuthClient,
@@ -633,7 +637,7 @@ mod tests {
             .secrets
             .push(last_stored_secret.lock().unwrap().clone().unwrap());
 
-        let key = RawKey::try_from(&secret.key.0).unwrap();
+        let key = RawKey::decode::<KEY_SECRET_LEN>(secret.key.0.expose_secret()).unwrap();
 
         assert!(client.is_secret_valid(&key, &ctx))
     }
