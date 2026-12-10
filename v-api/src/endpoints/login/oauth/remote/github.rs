@@ -2,11 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use http::{HeaderMap, HeaderValue, header::USER_AGENT};
+use async_trait::async_trait;
+use http::{HeaderMap, HeaderValue, StatusCode, header::USER_AGENT};
 use hyper::body::Bytes;
 use reqwest::Request;
 use serde::Deserialize;
-use std::fmt;
+use std::{fmt, sync::Arc};
+use url::Url;
 
 use crate::{
     config::ResolvedOAuthConfig,
@@ -18,6 +20,7 @@ use crate::{
             OAuthProviderDeviceRemoteInfo,
         },
     },
+    mapper::{IdentityResolver, IdentityResolverError, ResolvedIdentity},
 };
 
 use super::super::{ExtractUserInfo, OAuthProvider, OAuthProviderName};
@@ -129,6 +132,46 @@ impl ExtractUserInfo for GitHubOAuthProvider {
     }
 }
 
+/// Resolves GitHub logins to the numeric id of the account that currently holds them.
+struct GitHubIdentityResolver {
+    client: reqwest::Client,
+}
+
+#[async_trait]
+impl IdentityResolver for GitHubIdentityResolver {
+    async fn resolve(&self, handle: &str) -> Result<ResolvedIdentity, IdentityResolverError> {
+        let other = |err: reqwest::Error| IdentityResolverError::Other(Box::new(err));
+
+        // The login is pushed as a single path segment so that it can not address another endpoint.
+        let mut url = Url::parse("https://api.github.com/users").expect("Static url must parse");
+        url.path_segments_mut()
+            .expect("Static url must have a path")
+            .push(handle);
+
+        let response = self
+            .client
+            .get(url)
+            .header(USER_AGENT, "v-api")
+            .send()
+            .await
+            .map_err(other)?;
+
+        match response.status() {
+            StatusCode::NOT_FOUND => Err(IdentityResolverError::NotFound(handle.to_string())),
+            _ => response
+                .error_for_status()
+                .map_err(other)?
+                .json::<GitHubUser>()
+                .await
+                .map(|user| ResolvedIdentity {
+                    id: user.id.to_string(),
+                    handle: user.login,
+                })
+                .map_err(other),
+        }
+    }
+}
+
 impl OAuthProvider for GitHubOAuthProvider {
     fn name(&self) -> OAuthProviderName {
         OAuthProviderName::GitHub
@@ -154,6 +197,11 @@ impl OAuthProvider for GitHubOAuthProvider {
     }
     fn supports_pkce(&self) -> bool {
         true
+    }
+    fn identity_resolver(&self) -> Option<Arc<dyn IdentityResolver>> {
+        Some(Arc::new(GitHubIdentityResolver {
+            client: self.client.clone(),
+        }))
     }
 
     fn authz_code_flow_info(&self) -> Option<&OAuthProviderAuthorizationCodeInfo> {

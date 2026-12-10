@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use default::{DefaultMapperData, DefaultMapperDataV1};
 use email_address::{EmailAddressMapperData, EmailAddressMapperDataV1};
 use email_domain::{EmailDomainMapperData, EmailDomainMapperDataV1};
-use github_username::{GitHubUsernameMapperData, GitHubUsernameMapperDataV1};
+use github_username::{GitHubUsernameMapperData, SubmittedGitHubUsernameRule};
 use newtype_uuid::TypedUuid;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use tap::TapFallible;
 use thiserror::Error;
 use v_model::{AccessGroup, AccessGroupId};
 
-use crate::endpoints::login::UserInfo;
+use crate::endpoints::login::{UserInfo, oauth::OAuthProviderName};
 
 use self::{
     default::DefaultMapper, email_address::EmailAddressMapper, email_domain::EmailDomainMapper,
@@ -51,6 +51,63 @@ pub struct MappingGrants {
     pub groups: Vec<String>,
 }
 
+/// The stable identity of an account for an identity provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedIdentity {
+    /// The identifier that the provider never reassigns to another account.
+    pub id: String,
+    pub handle: String,
+}
+
+#[derive(Debug, Error)]
+pub enum IdentityResolverError {
+    #[error("No account exists for {0}")]
+    NotFound(String),
+    #[error("Failed to resolve identity")]
+    Other(#[source] Box<dyn StdError + Send + Sync>),
+}
+
+/// Resolves a handle into the stable identity of the account that currently
+/// holds it.
+#[async_trait]
+pub trait IdentityResolver: Send + Sync + 'static {
+    async fn resolve(&self, handle: &str) -> Result<ResolvedIdentity, IdentityResolverError>;
+}
+
+/// A rule that must be assigned a stable account identity before it is stored.
+pub struct IdentityLookup {
+    provider: OAuthProviderName,
+    handle: String,
+    assign: Box<dyn FnOnce(ResolvedIdentity) -> Value + Send>,
+}
+
+impl IdentityLookup {
+    pub fn new(
+        provider: OAuthProviderName,
+        handle: String,
+        assign: impl FnOnce(ResolvedIdentity) -> Value + Send + 'static,
+    ) -> Self {
+        Self {
+            provider,
+            handle,
+            assign: Box::new(assign),
+        }
+    }
+
+    pub fn provider(&self) -> &OAuthProviderName {
+        &self.provider
+    }
+
+    pub fn handle(&self) -> &str {
+        &self.handle
+    }
+
+    /// Assign the resolved identity and retrieve the resolved mapping rule
+    pub fn assign(self, identity: ResolvedIdentity) -> Value {
+        (self.assign)(identity)
+    }
+}
+
 /// Interface for generating mapping rules from mapper configurations
 pub trait MappingEngine: Send + Sync + 'static {
     // TODO: Would love to fix this so it isn't a Value...
@@ -64,6 +121,10 @@ pub trait MappingEngine: Send + Sync + 'static {
     // TODO: Would love to fix this so it isn't a Value...
     /// Validates whether the provided data represents a known mapping rule.
     fn validate_mapping_data(&self, value: &Value) -> bool;
+    /// Returns the optional identity lookup that a rule needs before it can be stored.
+    fn identity_lookup(&self, _rule: &Value) -> Option<IdentityLookup> {
+        None
+    }
 }
 
 /// Resolve a rule's configured group names against the known groups. Names are the only
@@ -109,15 +170,22 @@ pub enum MappingRulesData {
     GitHubUsername(GitHubUsernameMapperData),
 }
 
-/// V1 rules can carry permission assignments which are no longer supported.
+/// V1 rules can carry permission assignments which are no longer supported. V1 GitHub username
+/// rules are not read because they do not pin a stable GitHub account id.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "rule", rename_all = "snake_case")]
 pub enum MappingRulesDataV1 {
     Default(DefaultMapperDataV1),
     EmailAddress(EmailAddressMapperDataV1),
     EmailDomain(EmailDomainMapperDataV1),
+}
+
+/// Rules as administrators submit them before they are completed for storage.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "rule")]
+enum SubmittedMappingRule {
     #[serde(rename = "github_username")]
-    GitHubUsername(GitHubUsernameMapperDataV1),
+    GitHubUsername(SubmittedGitHubUsernameRule),
 }
 
 /// A rule as it may be stored. This may be either a legacy v1 rule or a current rule.
@@ -152,9 +220,6 @@ impl From<StoredMappingRule> for Box<dyn MapperRule> {
             StoredMappingRule::V1(MappingRulesDataV1::EmailDomain(data)) => {
                 Box::new(EmailDomainMapper::from_v1(data))
             }
-            StoredMappingRule::V1(MappingRulesDataV1::GitHubUsername(data)) => {
-                Box::new(GitHubUsernameMapper::from_v1(data))
-            }
         }
     }
 }
@@ -179,6 +244,15 @@ impl MappingEngine for DefaultMappingEngine {
                 tracing::warn!(?value, ?err, "Failed to parse mapping rule");
             })
             .is_ok()
+    }
+
+    fn identity_lookup(&self, rule: &Value) -> Option<IdentityLookup> {
+        // GitHub mappers are the only mappers that need identity lookup
+        serde_json::from_value::<SubmittedMappingRule>(rule.clone())
+            .ok()
+            .map(|rule| match rule {
+                SubmittedMappingRule::GitHubUsername(rule) => rule.identity_lookup(),
+            })
     }
 }
 
@@ -207,7 +281,6 @@ mod tests {
             json!({ "rule": "default", "permissions": permissions, "groups": ["a"] }),
             json!({ "rule": "email_address", "email": "a@example.com", "permissions": permissions, "groups": ["a"] }),
             json!({ "rule": "email_domain", "domain": "example.com", "permissions": permissions, "groups": ["a"] }),
-            json!({ "rule": "github_username", "github_username": "a", "permissions": permissions, "groups": ["a"] }),
         ]
     }
 
@@ -246,6 +319,25 @@ mod tests {
         let grants = create(json!({ "rule": "default", "groups": ["a"] }));
 
         assert_eq!(vec!["a".to_string()], grants.groups);
+    }
+
+    /// GitHub username rules that do not pin an account id are not read
+    #[test]
+    fn github_username_rules_require_an_account_id() {
+        let engine = DefaultMappingEngine;
+
+        for rule in [
+            json!({ "rule": "github_username", "github_username": "a", "groups": ["a"] }),
+            json!({ "rule": "github_username", "github_username": "a", "permissions": [], "groups": ["a"] }),
+        ] {
+            assert!(engine.create_mapping(&rule).is_err(), "{rule}");
+            assert!(!engine.validate_mapping_data(&rule), "{rule}");
+        }
+
+        assert_eq!(
+            vec!["a".to_string()],
+            create(json!({ "rule": "github_username", "github_username": "a", "github_id": "1", "groups": ["a"] })).groups
+        );
     }
 
     #[test]

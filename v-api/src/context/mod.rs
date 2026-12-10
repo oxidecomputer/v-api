@@ -528,6 +528,9 @@ where
         name: OAuthProviderName,
         provider_fn: Box<dyn OAuthProviderFn>,
     ) {
+        if let Some(resolver) = provider_fn().identity_resolver() {
+            self.mapping.set_identity_resolver(name.clone(), resolver);
+        }
         self.auth.insert_oauth_provider(name, provider_fn);
     }
 

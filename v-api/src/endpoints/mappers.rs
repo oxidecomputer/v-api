@@ -18,8 +18,9 @@ use v_model::{
 
 use crate::{
     context::{ApiContext, VContextWithCaller, mapping::AddMapperError},
+    mapper::IdentityResolverError,
     permissions::{VAppPermission, VPermission},
-    response::{bad_request, client_error},
+    response::{bad_request, client_error, internal_error},
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -84,6 +85,9 @@ where
         .await
         .map_err(|err| match err {
             AddMapperError::InvalidRule => bad_request("Invalid rule payload"),
+            err @ AddMapperError::UnsupportedProvider(_) => bad_request(err),
+            AddMapperError::Identity(err @ IdentityResolverError::NotFound(_)) => bad_request(err),
+            AddMapperError::Identity(err) => internal_error(err),
             AddMapperError::Resource(err) => err.into(),
         })?;
 

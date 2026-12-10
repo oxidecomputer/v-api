@@ -4,7 +4,10 @@
 
 use newtype_uuid::TypedUuid;
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 use v_model::{
     AccessGroup, AccessGroupId, Mapper, MapperEvent, MapperId, MapperSource, NewMapper,
     NewMapperEvent, UserId,
@@ -14,8 +17,8 @@ use v_model::{
 
 use crate::{
     VApiStorage,
-    endpoints::login::UserInfo,
-    mapper::{MappingEngine, resolve_mapped_groups},
+    endpoints::login::{UserInfo, oauth::OAuthProviderName},
+    mapper::{IdentityResolver, IdentityResolverError, MappingEngine, resolve_mapped_groups},
     permissions::{VAppPermission, VPermission},
     response::{OptionalResource, ResourceError, ResourceResult, resource_restricted},
 };
@@ -24,6 +27,10 @@ use crate::{
 pub enum AddMapperError {
     #[error("Mapper rule is invalid")]
     InvalidRule,
+    #[error("Accounts on {0} can not be resolved")]
+    UnsupportedProvider(OAuthProviderName),
+    #[error(transparent)]
+    Identity(#[from] IdentityResolverError),
     #[error(transparent)]
     Resource(#[from] ResourceError<StoreError>),
 }
@@ -32,6 +39,7 @@ pub struct MappingContext<T> {
     engine: Option<Arc<dyn MappingEngine>>,
     storage: Arc<dyn VApiStorage<T>>,
     preset_mappers: Vec<Mapper>,
+    identity_resolvers: HashMap<OAuthProviderName, Arc<dyn IdentityResolver>>,
 }
 
 impl<T> MappingContext<T>
@@ -43,6 +51,7 @@ where
             engine: None,
             storage,
             preset_mappers: Vec::new(),
+            identity_resolvers: HashMap::new(),
         }
     }
 
@@ -61,6 +70,14 @@ where
 
     pub fn set_preset_mappers(&mut self, mappers: Vec<Mapper>) {
         self.preset_mappers = mappers;
+    }
+
+    pub fn set_identity_resolver(
+        &mut self,
+        provider: OAuthProviderName,
+        resolver: Arc<dyn IdentityResolver>,
+    ) {
+        self.identity_resolvers.insert(provider, resolver);
     }
 
     pub fn is_preset(&self, id: &TypedUuid<MapperId>) -> bool {
@@ -109,15 +126,48 @@ where
     ) -> Result<Mapper, AddMapperError> {
         if !caller.can(&VPermission::CreateMapper.into()) {
             Err(ResourceError::Restricted.into())
-        } else if !self.validate(&new_mapper.rule) {
-            Err(AddMapperError::InvalidRule)
-        } else if !self.can_grant_mapping(caller, visible_groups, &new_mapper.rule) {
-            Err(ResourceError::Restricted.into())
         } else {
-            let mapper = MapperStore::upsert(&*self.storage, new_mapper)
+            let rule = self.resolve_identity(&new_mapper.rule).await?;
+
+            if !self.validate(&rule) {
+                Err(AddMapperError::InvalidRule)
+            } else if !self.can_grant_mapping(caller, visible_groups, &rule) {
+                Err(ResourceError::Restricted.into())
+            } else {
+                let mapper = MapperStore::upsert(
+                    &*self.storage,
+                    &NewMapper {
+                        id: new_mapper.id,
+                        name: new_mapper.name.clone(),
+                        rule,
+                        activations: new_mapper.activations,
+                        max_activations: new_mapper.max_activations,
+                    },
+                )
                 .await
                 .map_err(ResourceError::from)?;
-            Ok(mapper)
+                Ok(mapper)
+            }
+        }
+    }
+
+    async fn resolve_identity(&self, rule: &Value) -> Result<Value, AddMapperError> {
+        match self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.identity_lookup(rule))
+        {
+            Some(lookup) => {
+                let resolver = self
+                    .identity_resolvers
+                    .get(lookup.provider())
+                    .ok_or_else(|| {
+                        AddMapperError::UnsupportedProvider(lookup.provider().clone())
+                    })?;
+                let identity = resolver.resolve(lookup.handle()).await?;
+                Ok(lookup.assign(identity))
+            }
+            None => Ok(rule.clone()),
         }
     }
 
@@ -314,11 +364,14 @@ mod tests {
         storage::{MockMapperEventStore, MockMapperStore},
     };
 
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::{AddMapperError, MappingContext};
     use crate::{
         context::test_mocks::MockStorage,
-        endpoints::login::{ExternalUserId, UserInfo},
-        mapper::DefaultMappingEngine,
+        endpoints::login::{ExternalUserId, UserInfo, oauth::OAuthProviderName},
+        mapper::{DefaultMappingEngine, IdentityResolver, IdentityResolverError, ResolvedIdentity},
         permissions::VPermission,
         response::ResourceError,
     };
@@ -430,6 +483,125 @@ mod tests {
         assert!(matches!(
             refused,
             Err(AddMapperError::Resource(ResourceError::Restricted))
+        ));
+    }
+
+    /// A resolver that answers every lookup with the same account and counts its lookups.
+    #[derive(Default)]
+    struct FakeResolver {
+        lookups: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl IdentityResolver for FakeResolver {
+        async fn resolve(&self, _handle: &str) -> Result<ResolvedIdentity, IdentityResolverError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedIdentity {
+                id: "1001".to_string(),
+                handle: "trusted-dev".to_string(),
+            })
+        }
+    }
+
+    fn github_mapper() -> NewMapper {
+        NewMapper {
+            rule: json!({ "rule": "github_username", "github_username": "Trusted-Dev", "groups": ["engineering"] }),
+            ..mapper(vec![])
+        }
+    }
+
+    fn mapper_admin(group: &AccessGroup<VPermission>) -> Caller<VPermission> {
+        caller_with(vec![
+            VPermission::CreateMapper,
+            VPermission::ManageGroupMembership(group.id),
+            VPermission::CreateGroup,
+        ])
+    }
+
+    /// A GitHub username rule is stored pinned to the account id that GitHub resolves.
+    #[tokio::test]
+    async fn github_username_rule_is_pinned_when_stored() {
+        let engineering = group("engineering");
+        let resolver = Arc::new(FakeResolver::default());
+        let mut mapping = mapping_context();
+        mapping.set_identity_resolver(OAuthProviderName::GitHub, resolver.clone());
+
+        let stored = mapping
+            .add_mapper(
+                &mapper_admin(&engineering),
+                std::slice::from_ref(&engineering),
+                &github_mapper(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            json!({ "rule": "github_username", "github_username": "trusted-dev", "github_id": "1001", "groups": ["engineering"] }),
+            stored.rule
+        );
+        assert_eq!(1, resolver.lookups.load(Ordering::SeqCst));
+    }
+
+    /// Rules that do not name an external account are stored without contacting any provider.
+    #[tokio::test]
+    async fn other_rules_do_not_resolve_identities() {
+        let engineering = group("engineering");
+        let resolver = Arc::new(FakeResolver::default());
+        let mut mapping = mapping_context();
+        mapping.set_identity_resolver(OAuthProviderName::GitHub, resolver.clone());
+
+        assert!(
+            mapping
+                .add_mapper(
+                    &mapper_admin(&engineering),
+                    std::slice::from_ref(&engineering),
+                    &mapper(vec!["engineering"])
+                )
+                .await
+                .is_ok()
+        );
+        assert_eq!(0, resolver.lookups.load(Ordering::SeqCst));
+    }
+
+    /// Callers who can not create mappers never cause a lookup.
+    #[tokio::test]
+    async fn unauthorized_callers_do_not_resolve_identities() {
+        let engineering = group("engineering");
+        let resolver = Arc::new(FakeResolver::default());
+        let mut mapping = mapping_context();
+        mapping.set_identity_resolver(OAuthProviderName::GitHub, resolver.clone());
+
+        let refused = mapping
+            .add_mapper(
+                &caller_with(vec![]),
+                std::slice::from_ref(&engineering),
+                &github_mapper(),
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(AddMapperError::Resource(ResourceError::Restricted))
+        ));
+        assert_eq!(0, resolver.lookups.load(Ordering::SeqCst));
+    }
+
+    /// A GitHub username rule can not be stored when GitHub is not a configured provider.
+    #[tokio::test]
+    async fn github_username_rule_requires_a_github_resolver() {
+        let engineering = group("engineering");
+        let refused = mapping_context()
+            .add_mapper(
+                &mapper_admin(&engineering),
+                std::slice::from_ref(&engineering),
+                &github_mapper(),
+            )
+            .await;
+
+        assert!(matches!(
+            refused,
+            Err(AddMapperError::UnsupportedProvider(
+                OAuthProviderName::GitHub
+            ))
         ));
     }
 
