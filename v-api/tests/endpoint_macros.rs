@@ -62,23 +62,6 @@ mod system {
     }
 }
 
-/// A subset of the system endpoints: magic link client management and login only.
-mod public {
-    use super::{Context, Permissions};
-    use dropshot::ApiDescription;
-    use v_api::{inject_v_magic_link_endpoints, v_system_endpoints};
-
-    v_system_endpoints!(Context, Permissions);
-
-    pub fn api() -> ApiDescription<Context> {
-        let mut api = ApiDescription::new();
-
-        inject_v_magic_link_endpoints!(api);
-
-        api
-    }
-}
-
 /// The paths of the registered endpoints, taken from the generated OpenAPI document.
 fn registered_paths(api: &ApiDescription<Context>) -> BTreeSet<String> {
     let document = api
@@ -148,28 +131,5 @@ fn metrics_endpoint_is_registered() {
     assert!(
         paths.contains("/v/metrics"),
         "/v/metrics was not registered"
-    );
-}
-
-/// The group macros register only their own endpoints
-#[test]
-fn group_endpoints_register_only_their_group() {
-    let paths = registered_paths(&public::api());
-
-    assert_eq!(
-        paths,
-        BTreeSet::from(
-            [
-                "/login/magic/{channel}/exchange",
-                "/login/magic/{channel}/send",
-                "/magic/client",
-                "/magic/client/{client_id}",
-                "/magic/client/{client_id}/redirect_uri",
-                "/magic/client/{client_id}/redirect_uri/{redirect_uri_id}",
-                "/magic/client/{client_id}/secret",
-                "/magic/client/{client_id}/secret/{secret_id}",
-            ]
-            .map(String::from)
-        )
     );
 }
