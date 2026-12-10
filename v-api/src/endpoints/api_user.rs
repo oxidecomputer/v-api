@@ -24,7 +24,7 @@ use v_model::{
 
 use crate::{
     VContext,
-    authn::key::RawKey,
+    authn::key::{KEY_SECRET_LEN, NONCE_SECRET_LEN, RawKey},
     context::{ApiContext, VContextWithCaller},
     error::ApiError,
     permissions::{VAppPermission, VAppPermissionResponse},
@@ -337,7 +337,7 @@ where
 {
     let info = ctx.user.get_api_user(&caller, &path.user_id).await?;
     let key_id = TypedUuid::new_v4();
-    let key = RawKey::generate::<24>(key_id.as_untyped_uuid())
+    let key = RawKey::generate::<KEY_SECRET_LEN>(key_id.as_untyped_uuid())
         .sign(ctx.signer())
         .await
         .map_err(to_internal_error)?;
@@ -687,7 +687,7 @@ where
     // This endpoint can only be called by the user themselves, it can not be performed on behalf
     // of a user
     if caller.is(&path.user_id) {
-        let secret = RawKey::try_from(body.token.as_str()).map_err(|err| {
+        let secret = RawKey::decode::<NONCE_SECRET_LEN>(body.token.as_str()).map_err(|err| {
             tracing::debug!(?err, "Invalid link request token");
             bad_request("Malformed link request token")
         })?;

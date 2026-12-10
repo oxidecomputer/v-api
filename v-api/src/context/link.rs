@@ -15,7 +15,7 @@ use crate::{
     VApiStorage,
     authn::{
         Sign,
-        key::{RawKey, SignedKey},
+        key::{NONCE_SECRET_LEN, RawKey, SignedKey},
     },
     permissions::{VAppPermission, VPermission},
     response::{ResourceResult, resource_restricted},
@@ -56,7 +56,7 @@ where
     ) -> ResourceResult<SignedKey, StoreError> {
         if caller.can(&VPermission::CreateUserApiProviderLinkToken.into()) {
             let link_id = TypedUuid::new_v4();
-            let secret = RawKey::generate::<8>(link_id.as_untyped_uuid());
+            let secret = RawKey::generate::<NONCE_SECRET_LEN>(link_id.as_untyped_uuid());
             let signed = secret.sign(signer).await.unwrap();
 
             Ok(LinkRequestStore::upsert(

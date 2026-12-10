@@ -458,7 +458,7 @@ mod tests {
 
     use super::{MagicLinkContext, MagicLinkMessage, MagicLinkTarget};
     use crate::{
-        authn::key::RawKey,
+        authn::key::{NONCE_SECRET_LEN, RawKey},
         context::test_mocks::{MockStorage, mock_context},
         messenger::{Message, Messenger, MessengerError},
         permissions::VPermission,
@@ -538,7 +538,7 @@ mod tests {
         let storage = Arc::new(storage);
         let ctx = mock_context(storage.clone()).await;
         let mlink_ctx = mock_mlink_context(storage);
-        let key = RawKey::generate::<8>(&Uuid::new_v4());
+        let key = RawKey::generate::<NONCE_SECRET_LEN>(&Uuid::new_v4());
         let attempt = mlink_ctx
             .send_login_attempt(
                 key,
@@ -603,7 +603,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let key = RawKey::generate::<8>(&Uuid::new_v4());
+        let key = RawKey::generate::<NONCE_SECRET_LEN>(&Uuid::new_v4());
 
         mlink_ctx
             .send_login_attempt(
@@ -672,7 +672,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let key = RawKey::generate::<8>(&Uuid::new_v4());
+        let key = RawKey::generate::<NONCE_SECRET_LEN>(&Uuid::new_v4());
 
         mlink_ctx
             .send_login_attempt(
@@ -701,7 +701,10 @@ mod tests {
         let mut storage = MockStorage::new();
         let mut attempt_store = MockMagicLinkAttemptStore::new();
         let key_id = Uuid::new_v4();
-        let key = RawKey::generate::<8>(&key_id).sign(signer).await.unwrap();
+        let key = RawKey::generate::<NONCE_SECRET_LEN>(&key_id)
+            .sign(signer)
+            .await
+            .unwrap();
         let (signature, _key) = (key.signature().to_string(), key.key());
         let attempt = MagicLinkAttempt {
             id: TypedUuid::new_v4(),

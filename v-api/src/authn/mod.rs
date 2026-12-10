@@ -26,7 +26,7 @@ use v_model::permissions::PermissionStorage;
 use crate::{
     authn::{
         jwt::{ServiceAccountClaims, TokenClaims, UserClaims},
-        key::RawKey,
+        key::{KEY_SECRET_LEN, RawKey},
     },
     context::ApiContext,
     permissions::VAppPermission,
@@ -117,7 +117,7 @@ impl AuthToken {
                 );
 
                 Ok(AuthToken::User(UserToken::ApiKey(
-                    RawKey::try_from(token.as_str()).map_err(|err| {
+                    RawKey::decode::<KEY_SECRET_LEN>(token.as_str()).map_err(|err| {
                         tracing::info!(?err, "Failed to parse API key");
                         AuthError::FailedToExtract
                     })?,
