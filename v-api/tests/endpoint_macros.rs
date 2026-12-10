@@ -33,9 +33,9 @@ mod system {
     use dropshot::ApiDescription;
     use v_api::{inject_endpoints, v_system_endpoints};
     #[cfg(feature = "metrics")]
-    use v_api::{inject_v_metrics_endpoints, v_metrics_endpoints};
+    use v_api::{inject_endpoints_metrics, v_metrics_endpoints};
     #[cfg(feature = "sagas")]
-    use v_api::{inject_v_saga_endpoints, v_saga_endpoints};
+    use v_api::{inject_endpoints_saga, v_saga_endpoints};
 
     v_system_endpoints!(Context, Permissions);
 
@@ -53,10 +53,10 @@ mod system {
         inject_endpoints!(api);
 
         #[cfg(feature = "sagas")]
-        inject_v_saga_endpoints!(api);
+        inject_endpoints_saga!(api);
 
         #[cfg(feature = "metrics")]
-        inject_v_metrics_endpoints!(api);
+        inject_endpoints_metrics!(api);
 
         api
     }
@@ -109,7 +109,7 @@ fn system_endpoints_are_registered() {
     }
 }
 
-/// The endpoints of `v_saga_endpoints` are reachable once `inject_v_saga_endpoints` has run
+/// The endpoints of `v_saga_endpoints` are reachable once `inject_endpoints_saga` has run
 #[cfg(feature = "sagas")]
 #[test]
 fn saga_endpoints_are_registered() {
@@ -122,7 +122,7 @@ fn saga_endpoints_are_registered() {
     );
 }
 
-/// The endpoint of `v_metrics_endpoints` is reachable once `inject_v_metrics_endpoints` has run
+/// The endpoint of `v_metrics_endpoints` is reachable once `inject_endpoints_metrics` has run
 #[cfg(feature = "metrics")]
 #[test]
 fn metrics_endpoint_is_registered() {

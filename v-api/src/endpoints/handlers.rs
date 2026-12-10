@@ -839,7 +839,7 @@ mod macros {
 
     /// OpenID discovery and JWKS
     #[macro_export]
-    macro_rules! inject_v_well_known_endpoints {
+    macro_rules! inject_endpoints_well_known {
         ($api:ident) => {
             // .well-known
             $api.register(openid_configuration)
@@ -851,7 +851,7 @@ mod macros {
 
     /// Calling user lookup
     #[macro_export]
-    macro_rules! inject_v_self_endpoints {
+    macro_rules! inject_endpoints_user {
         ($api:ident) => {
             // Self
             $api.register(get_self)
@@ -861,7 +861,7 @@ mod macros {
 
     /// User, group, and mapper management
     #[macro_export]
-    macro_rules! inject_v_admin_endpoints {
+    macro_rules! inject_endpoints_user_admin {
         ($api:ident) => {
             // User Management
             $api.register(list_api_users)
@@ -917,7 +917,7 @@ mod macros {
 
     /// OAuth login flows and the token endpoint
     #[macro_export]
-    macro_rules! inject_v_oauth_endpoints {
+    macro_rules! inject_endpoints_oauth {
         ($api:ident) => {
             // OAuth Authorization Login
             $api.register(authz_code_redirect)
@@ -945,7 +945,7 @@ mod macros {
 
     /// OAuth client management
     #[macro_export]
-    macro_rules! inject_v_oauth_admin_endpoints {
+    macro_rules! inject_endpoints_oauth_admin {
         ($api:ident) => {
             // OAuth Client Management
             $api.register(list_oauth_clients)
@@ -981,7 +981,7 @@ mod macros {
 
     /// Magic link login
     #[macro_export]
-    macro_rules! inject_v_magic_link_endpoints {
+    macro_rules! inject_endpoints_magic_link {
         ($api:ident) => {
             // Magic Link Login
             $api.register(magic_link_send)
@@ -993,7 +993,7 @@ mod macros {
 
     /// Magic link client management
     #[macro_export]
-    macro_rules! inject_v_magic_link_admin_endpoints {
+    macro_rules! inject_endpoints_magic_link_admin {
         ($api:ident) => {
             // Magic Link Client Management
             $api.register(list_magic_links)
@@ -1015,7 +1015,7 @@ mod macros {
 
     /// Local development mock login. Gated on the invoking crate's `local-dev` feature.
     #[macro_export]
-    macro_rules! inject_v_local_dev_endpoints {
+    macro_rules! inject_endpoints_local_dev {
         ($api:ident) => {
             // Local development mock login
             #[cfg(feature = "local-dev")]
@@ -1028,14 +1028,14 @@ mod macros {
     #[macro_export]
     macro_rules! inject_endpoints {
         ($api:ident) => {
-            $crate::inject_v_well_known_endpoints!($api);
-            $crate::inject_v_self_endpoints!($api);
-            $crate::inject_v_admin_endpoints!($api);
-            $crate::inject_v_oauth_endpoints!($api);
-            $crate::inject_v_oauth_admin_endpoints!($api);
-            $crate::inject_v_magic_link_endpoints!($api);
-            $crate::inject_v_magic_link_admin_endpoints!($api);
-            $crate::inject_v_local_dev_endpoints!($api);
+            $crate::inject_endpoints_well_known!($api);
+            $crate::inject_endpoints_user!($api);
+            $crate::inject_endpoints_user_admin!($api);
+            $crate::inject_endpoints_oauth!($api);
+            $crate::inject_endpoints_oauth_admin!($api);
+            $crate::inject_endpoints_magic_link!($api);
+            $crate::inject_endpoints_magic_link_admin!($api);
+            $crate::inject_endpoints_local_dev!($api);
         };
     }
 
@@ -1082,7 +1082,7 @@ mod macros {
 
     #[cfg(feature = "sagas")]
     #[macro_export]
-    macro_rules! inject_v_saga_endpoints {
+    macro_rules! inject_endpoints_saga {
         ($api:ident) => {
             // Saga endpoints
             $api.register(list_sagas)
@@ -1113,7 +1113,7 @@ mod macros {
 
     #[cfg(feature = "metrics")]
     #[macro_export]
-    macro_rules! inject_v_metrics_endpoints {
+    macro_rules! inject_endpoints_metrics {
         ($api:ident) => {
             // Metrics endpoints
             $api.register(metrics)

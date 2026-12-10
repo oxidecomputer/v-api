@@ -66,16 +66,14 @@ inject_endpoints!(api);
 To register only some of the endpoints (for example a server exposing only magic link
 endpoints), use the group macros instead of `inject_endpoints`. `inject_endpoints` registers all of them.
 
-| Macro | Endpoints |
-|-------|-----------|
-| `inject_v_well_known_endpoints` | `/.well-known/*` |
-| `inject_v_self_endpoints` | `/self` |
-| `inject_v_admin_endpoints` | `/api-user*` <br/> `/api-user-provider/*` <br/> `/group-membership/*` <br/> `/group*` <br/> `/mapper*` |
-| `inject_v_oauth_endpoints` | `/login/oauth/*` <br/> `/oauth/token` |
-| `inject_v_oauth_admin_endpoints` | `/oauth/client*` |
-| `inject_v_magic_link_endpoints` | `/login/magic/*` |
-| `inject_v_magic_link_admin_endpoints` | `/magic/client*` |
-| `inject_v_local_dev_endpoints` | `/login/local` (invoking crate's `local-dev` feature only) |
+- `inject_endpoints_well_known`: `/.well-known/*`
+- `inject_endpoints_user`: `/self`
+- `inject_endpoints_user_admin`: `/api-user*`, `/api-user-provider/*`, `/group-membership/*`, `/group*`, `/mapper*`
+- `inject_endpoints_oauth`: `/login/oauth/*`, `/oauth/token`
+- `inject_endpoints_oauth_admin`: `/oauth/client*`
+- `inject_endpoints_magic_link`: `/login/magic/*`
+- `inject_endpoints_magic_link_admin`: `/magic/client*`
+- `inject_endpoints_local_dev`: `/login/local` (invoking crate's `local-dev` feature only)
 
 ### Endpoints
 
