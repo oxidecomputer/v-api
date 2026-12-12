@@ -24,8 +24,8 @@ use v_model::saga::{
 };
 use v_model::{
     AccessGroup, AccessGroupId, AccessGroupSource, ApiUserInfo, ApiUserProvider, LinkRequest,
-    Mapper, MapperSource, NewApiUserProvider, NewLinkRequest, OAuthClientId, Permissions, UserId,
-    UserProviderId,
+    Mapper, MapperSource, NewApiUserProvider, NewLinkRequest, NewMapper, OAuthClientId,
+    Permissions, UserId, UserProviderId,
     permissions::{Caller, Permission},
     storage::{
         AccessGroupFilter, AccessGroupStore, AccessTokenStore, ApiKeyStore,
@@ -65,7 +65,7 @@ use crate::{
 
 pub mod auth;
 pub mod group;
-pub use group::GroupContext;
+pub use group::{GroupContext, GroupMembershipGrant};
 pub mod link;
 pub use link::LinkContext;
 pub mod login;
@@ -756,6 +756,78 @@ where
         self.user
             .add_user_to_group(caller, api_user_id, &group)
             .await
+    }
+
+    /// Adds every user holding `identity` to a group. If no user holds it yet, creates a single
+    /// use mapper that adds the first user to log in with it. Requires the same permissions as
+    /// adding an existing user to the group, and does not require `CreateMapper`.
+    pub async fn grant_group_membership(
+        &self,
+        caller: &Caller<T>,
+        group_id: &TypedUuid<AccessGroupId>,
+        email: &str,
+    ) -> ResourceResult<GroupMembershipGrant, StoreError> {
+        let group = self.group.get_group(caller, group_id).await?;
+        if !UserContext::can_change_membership(caller, &group, "add") {
+            return resource_restricted();
+        }
+
+        // Looked up without the caller's view of users: the caller learns only whether the
+        // email is in use, and the ids of the users added
+        let filter = ApiUserProviderFilter {
+            email: Some(vec![email.to_string()]),
+            ..Default::default()
+        };
+        let user_ids =
+            ApiUserProviderStore::list(&*self.storage, filter, &ListPagination::unlimited())
+                .await?
+                .into_iter()
+                .map(|provider| provider.user_id)
+                .collect::<BTreeSet<_>>();
+
+        if !user_ids.is_empty() {
+            for user_id in &user_ids {
+                self.user
+                    .add_user_to_group_unread(caller, user_id, &group)
+                    .await?;
+            }
+
+            return Ok(GroupMembershipGrant::Added {
+                user_ids: user_ids.into_iter().collect(),
+            });
+        }
+
+        // Mappers refer to groups by name, resolved when the mapper fires
+        let rule = serde_json::json!({
+            "rule": "email_address",
+            "email": email,
+            "groups": [group.name],
+        });
+        if !self.mapping.validate(&rule) {
+            return resource_error(StoreError::InvariantFailed(
+                "Mapping engine does not support email address rules".to_string(),
+            ));
+        }
+
+        if let Some(mapper) = self.mapping.find_active_mapper(&rule).await? {
+            return Ok(GroupMembershipGrant::Pending { mapper });
+        }
+
+        let id = TypedUuid::new_v4();
+        let mapper = self
+            .mapping
+            .add_mapper_unchecked(&NewMapper {
+                id,
+                name: format!("group-grant-{}-{}", group.name, id),
+                rule,
+                activations: Some(0),
+                max_activations: Some(1),
+            })
+            .await?;
+
+        tracing::info!(caller = ?caller.principal, ?group_id, mapper_id = ?mapper.id, "Created group grant mapper");
+
+        Ok(GroupMembershipGrant::Pending { mapper })
     }
 
     pub async fn remove_api_user_from_group(

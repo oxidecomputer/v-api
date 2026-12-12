@@ -32,7 +32,8 @@ mod macros {
                 },
                 group::{
                     add_group_permission_op, create_group_op, delete_group_op, get_groups_op,
-                    remove_group_permission_op, AccessGroupPath,
+                    grant_group_membership_op, remove_group_permission_op, AccessGroupPath,
+                    GrantGroupMembershipBody,
                     AccessGroupPermissionParams, AccessGroupUpdateParams,
                 },
                 login::{
@@ -781,6 +782,22 @@ mod macros {
                 list_api_users_for_group_op(&rqctx, path.into_inner()).await
             }
 
+            /// Grant group membership to an email address
+            ///
+            /// Adds the existing users with the email to the group. If none exist yet, creates a
+            /// single use mapper that adds the first user to log in with it.
+            #[endpoint {
+                method = POST,
+                path = "/group-membership/{group_id}",
+            }]
+            pub async fn grant_group_membership(
+                rqctx: RequestContext<$context_type>,
+                path: Path<AccessGroupPath>,
+                body: TypedBody<GrantGroupMembershipBody>,
+            ) -> Result<HttpResponseOk<v_api::GroupMembershipGrant>, HttpError> {
+                grant_group_membership_op(&rqctx, path.into_inner(), body.into_inner()).await
+            }
+
             // MAPPERS
 
             /// List all mappers
@@ -872,6 +889,8 @@ mod macros {
             $api.register(remove_api_user_from_group)
                 .expect("Failed to register endpoint");
             $api.register(get_group_members)
+                .expect("Failed to register endpoint");
+            $api.register(grant_group_membership)
                 .expect("Failed to register endpoint");
             $api.register(link_provider)
                 .expect("Failed to register endpoint");

@@ -17,9 +17,9 @@ use v_model::{
 };
 
 use crate::{
-    context::{ApiContext, VContextWithCaller},
+    context::{ApiContext, GroupMembershipGrant, VContextWithCaller},
     permissions::VAppPermission,
-    response::client_error,
+    response::{bad_request, client_error},
 };
 
 fn into_group_response<T, U>(group: AccessGroup<T>) -> AccessGroup<U>
@@ -183,5 +183,33 @@ where
             .delete_group(&caller, &path.group_id)
             .await
             .map(into_group_response)?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct GrantGroupMembershipBody {
+    /// A verified email address from any login provider
+    email: String,
+}
+
+/// Adds the users with an email to a group, or creates a single use mapper that adds the first
+/// user to log in with it
+#[instrument(skip(rqctx), err(Debug))]
+pub async fn grant_group_membership_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: AccessGroupPath,
+    body: GrantGroupMembershipBody,
+) -> Result<HttpResponseOk<GroupMembershipGrant>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    if body.email.trim().is_empty() {
+        return Err(bad_request("Email must not be empty"));
+    }
+
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    Ok(HttpResponseOk(
+        ctx.grant_group_membership(&caller, &path.group_id, &body.email)
+            .await?,
     ))
 }
