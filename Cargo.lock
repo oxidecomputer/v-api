@@ -4824,6 +4824,7 @@ dependencies = [
  "oauth2",
  "oauth2-reqwest",
  "partial-struct",
+ "percent-encoding",
  "rand 0.10.4",
  "reqwest",
  "rsa",

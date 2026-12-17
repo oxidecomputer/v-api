@@ -27,7 +27,7 @@ pub struct OAuthErrorResponse {
 }
 
 /// The error codes of RFC 6749 §4.1.2.1 and §5.2, and those added for the device flow by RFC 8628
-/// §3.5
+/// §3.5, and the error added for resource indicators by RFC 8707 §2
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OAuthErrorCode {
@@ -38,6 +38,7 @@ pub enum OAuthErrorCode {
     InvalidGrant,
     InvalidRequest,
     InvalidScope,
+    InvalidTarget,
     ServerError,
     SlowDown,
     TemporarilyUnavailable,

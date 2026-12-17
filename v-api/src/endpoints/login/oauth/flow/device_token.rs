@@ -32,6 +32,7 @@ use super::token::{AccessTokenResponse, TokenGrant};
 use crate::context::login::LoginAttemptCode;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
+    authn::audience::Audience,
     context::{ApiContext, VContext},
     endpoints::login::{LoginError, oauth::OAuthProvider},
     error::ApiError,
@@ -269,6 +270,9 @@ where
 pub struct DeviceTokenExchangeRequest {
     pub device_code: String,
     pub grant_type: String,
+    /// A resource indicator (RFC 8707 §2). Device tokens are only issued for
+    /// the REST API, so any resource is refused.
+    pub resource: Option<String>,
 }
 
 /// Body sent to the upstream provider's token endpoint during device code exchange.
@@ -306,7 +310,7 @@ pub async fn exchange_device_token_op<T>(
 where
     T: VAppPermission + PermissionStorage,
 {
-    let grant = DeviceCodeRequest::try_from(body.body)?.grant(body.credentials);
+    let grant = DeviceCodeRequest::try_from(body.body)?.grant(body.credentials)?;
     let response = TokenGrant::DeviceCode(grant)
         .exchange(rqctx.v_ctx(), Some(&path.into_inner().provider))
         .await?;
@@ -325,6 +329,9 @@ pub struct DeviceCodeGrant {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeviceCodeRequest {
     pub device_code: String,
+    /// A resource indicator (RFC 8707 §2). Device tokens are only issued for
+    /// the REST API, so any resource is refused.
+    pub resource: Option<String>,
 }
 
 /// The client id that a device client sends as its only credential
@@ -354,10 +361,16 @@ impl TryFrom<Option<ClientCredentials>> for DeviceClient {
 
 impl DeviceCodeRequest {
     /// Get the grant of the request for the device client that sent it
-    pub(crate) fn grant(self, client: DeviceClient) -> DeviceCodeGrant {
-        DeviceCodeGrant {
-            client_id: client.client_id,
-            device_code: self.device_code,
+    pub(crate) fn grant(self, client: DeviceClient) -> Result<DeviceCodeGrant, OAuthErrorResponse> {
+        match self.resource {
+            None => Ok(DeviceCodeGrant {
+                client_id: client.client_id,
+                device_code: self.device_code,
+            }),
+            Some(_) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidTarget,
+                Some("Device code grants do not accept a resource"),
+            )),
         }
     }
 }
@@ -370,6 +383,7 @@ impl TryFrom<DeviceTokenExchangeRequest> for DeviceCodeRequest {
         if request.grant_type == DEVICE_CODE_GRANT_TYPE {
             Ok(Self {
                 device_code: request.device_code,
+                resource: request.resource,
             })
         } else {
             Err(OAuthErrorResponse::new(
@@ -496,7 +510,16 @@ impl DeviceCodeGrant {
 
                 tracing::debug!("Verified and validated OAuth user via device flow");
 
-                Ok(complete_exchange(ctx, info, provider, &attempt, false, upstream).await?)
+                Ok(complete_exchange(
+                    ctx,
+                    info,
+                    provider,
+                    &attempt,
+                    Audience::Api,
+                    false,
+                    upstream,
+                )
+                .await?)
             }
             // The upstream provider did not answer with a token. This might be an error status, a
             // GitHub style 200 error, or one of the pending answers of RFC 8628 §3.5.
@@ -634,6 +657,7 @@ mod tests {
             grant_type: super::DEVICE_CODE_GRANT_TYPE.to_string(),
             device_code: Some("device-code".to_string()),
             provider_device_code: Some("upstream-code".to_string()),
+            resource: None,
         };
 
         assert_eq!(
@@ -770,6 +794,7 @@ mod tests {
         DeviceCodeRequest::try_from(DeviceTokenExchangeRequest {
             device_code: "device-code".to_string(),
             grant_type: grant_type.to_string(),
+            resource: None,
         })
     }
 
@@ -850,5 +875,22 @@ mod tests {
             json!({ "error": "access_denied", "error_description": "github returned a malformed response" }),
             error_json(&malformed)
         );
+    }
+
+    /// Device tokens are only issued for the REST API, so a request that names any resource is
+    /// refused.
+    #[test]
+    fn device_codes_refuse_resources() {
+        let client = DeviceClient {
+            client_id: TypedUuid::new_v4(),
+        };
+        let refused = DeviceCodeRequest {
+            device_code: "device-code".to_string(),
+            resource: Some("https://api.example.com".to_string()),
+        }
+        .grant(client)
+        .err()
+        .unwrap();
+        assert_eq!(OAuthErrorCode::InvalidTarget, refused.error);
     }
 }

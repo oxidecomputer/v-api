@@ -41,6 +41,7 @@ use super::{
 use crate::context::login::LoginAttemptCode;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
+    authn::audience::Audience,
     context::{ApiContext, VContext},
     endpoints::login::{
         LoginError, UserInfo,
@@ -127,6 +128,9 @@ struct AuthorizationQueryForm {
     /// PKCE code challenge method. Must be "S256".
     #[schemars(required)]
     code_challenge_method: Option<String>,
+    /// The resource that the access token is requested for (RFC 8707 §2). The REST API is
+    /// requested when it is absent.
+    resource: Option<String>,
 }
 
 /// The query of an authorization request
@@ -218,6 +222,56 @@ struct AuthorizationRequest {
     scope: String,
     code_challenge: String,
     code_challenge_method: String,
+    resource: Option<String>,
+}
+
+/// Get the audience of the resource that a login through the provider requests
+/// access to
+#[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
+fn authorized_audience<T>(
+    ctx: &VContext<T>,
+    provider: &OAuthProviderName,
+    resource: Option<&str>,
+) -> Result<Audience, OAuthErrorResponse>
+where
+    T: VAppPermission,
+{
+    match Audience::for_resource(ctx.public_url(), resource) {
+        Some(Audience::Api) => Ok(Audience::Api),
+        #[cfg(feature = "mcp")]
+        Some(Audience::Mcp) if ctx.mcp_provider() == Some(provider) => Ok(Audience::Mcp),
+        #[cfg(feature = "mcp")]
+        Some(Audience::Mcp) => Err(OAuthErrorResponse::new(
+            OAuthErrorCode::InvalidTarget,
+            Some("The resource is not available through this provider"),
+        )),
+        None => Err(OAuthErrorResponse::new(
+            OAuthErrorCode::InvalidTarget,
+            Some("Unknown resource"),
+        )),
+    }
+}
+
+/// Get the audience that a token is issued for when the requested resource is
+/// checked against the resource that the login attempt authorized (RFC 8707 §2.2)
+fn granted_audience(
+    public_url: &str,
+    authorized: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Audience, OAuthErrorResponse> {
+    let authorized = Audience::for_resource(public_url, authorized).ok_or_else(|| {
+        tracing::error!(?authorized, "Login attempt authorized an unknown resource");
+        internal_error("Login attempt authorized an unknown resource")
+    })?;
+
+    match requested.map(|resource| Audience::for_resource(public_url, Some(resource))) {
+        None => Ok(authorized),
+        Some(Some(requested)) if requested == authorized => Ok(authorized),
+        Some(_) => Err(OAuthErrorResponse::new(
+            OAuthErrorCode::InvalidTarget,
+            Some("The resource was not authorized"),
+        )),
+    }
 }
 
 impl AuthorizationRequest {
@@ -241,6 +295,7 @@ impl AuthorizationRequest {
                 scope,
                 code_challenge,
                 code_challenge_method,
+                resource: query.resource,
             })
         })
     }
@@ -349,6 +404,7 @@ where
     T: VAppPermission + PermissionStorage,
 {
     let request = AuthorizationRequest::parse::<T>(query)?;
+    let audience = authorized_audience(ctx, provider, request.resource.as_deref())?;
 
     // Find the configured provider for the requested remote backend. We should always have a valid
     // provider value, so if this fails then a 500 is returned
@@ -385,6 +441,7 @@ where
     // This is the client-to-v-api PKCE leg and is mandatory for all flows.
     attempt.pkce_challenge = Some(request.code_challenge);
     attempt.pkce_challenge_method = Some(request.code_challenge_method);
+    attempt.resource = Some(audience.uri(ctx.public_url()));
 
     // If the remote provider supports PKCE, also set up a challenge for the v-api-to-remote leg.
     // This is independent of the client-to-v-api PKCE above.
@@ -687,6 +744,9 @@ pub struct OAuthAuthzCodeExchangeBody {
     pub code: String,
     /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization code exchanges.
     pub code_verifier: String,
+    /// The resource that the access token is requested for (RFC 8707 §2). It must be the
+    /// resource that was authorized.
+    pub resource: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
@@ -752,6 +812,9 @@ pub struct AuthorizationCodeRequest {
     pub code: String,
     /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization code exchanges.
     pub code_verifier: String,
+    /// The resource that the access token is requested for (RFC 8707 §2). It must be the
+    /// resource that was authorized.
+    pub resource: Option<String>,
 }
 
 impl TryFrom<OAuthAuthzCodeExchangeBody> for AuthorizationCodeRequest {
@@ -764,6 +827,7 @@ impl TryFrom<OAuthAuthzCodeExchangeBody> for AuthorizationCodeRequest {
                 redirect_uri: body.redirect_uri,
                 code: body.code,
                 code_verifier: body.code_verifier,
+                resource: body.resource,
             })
         } else {
             Err(OAuthErrorResponse::new(
@@ -828,6 +892,12 @@ impl AuthorizationCodeGrant {
 
         tracing::debug!("Verified login attempt");
 
+        let audience = granted_audience(
+            ctx.public_url(),
+            attempt.resource.as_deref(),
+            self.request.resource.as_deref(),
+        )?;
+
         // Atomically claim this login attempt before doing any remote work. This transitions
         // the attempt from RemoteAuthenticated -> Complete in a single conditional UPDATE,
         // ensuring that a concurrent request using the same authorization code will fail.
@@ -864,6 +934,7 @@ impl AuthorizationCodeGrant {
             info,
             provider,
             &attempt,
+            audience,
             self.request_idp_token,
             upstream,
         )
@@ -1057,6 +1128,7 @@ async fn fetch_user_info(
 
 #[cfg(test)]
 mod tests {
+    use crate::authn::audience::Audience;
     use std::{
         net::{Ipv4Addr, SocketAddrV4},
         ops::Add,
@@ -1114,7 +1186,8 @@ mod tests {
     use super::super::{UpstreamTokens, complete_exchange};
     use super::{
         AuthorizationCodeRequest, ClientCredentials, CodeExchangeCredentials,
-        OAuthAuthzCodeExchangeBody, authz_code_redirect, oauth_redirect_response,
+        OAuthAuthzCodeExchangeBody, authorized_audience, authz_code_redirect, granted_audience,
+        oauth_redirect_response,
     };
     use crate::endpoints::login::oauth::OAuthProvider;
     use v_model::OAuthClientId;
@@ -1242,6 +1315,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let response = oauth_redirect_response(
@@ -1384,6 +1458,7 @@ mod tests {
                 grant_type: "authorization_code".to_string(),
                 device_code: None,
                 provider_device_code: None,
+                resource: None,
             };
 
             let mut storage = MockStorage::new();
@@ -1432,6 +1507,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let mut attempt_store = MockLoginAttemptStore::new();
@@ -1503,6 +1579,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let mut attempt_store = MockLoginAttemptStore::new();
@@ -1574,6 +1651,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let mut attempt_store = MockLoginAttemptStore::new();
@@ -1646,6 +1724,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let bad_client_id = LoginAttempt {
@@ -2144,6 +2223,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         }
     }
 
@@ -2171,6 +2251,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             true,
             mock_upstream_tokens(),
         )
@@ -2200,6 +2281,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             true,
             mock_upstream_tokens(),
         )
@@ -2230,9 +2312,17 @@ mod tests {
             refresh_token: None,
         };
 
-        let response = complete_exchange(&ctx, info, &provider, &attempt, true, upstream)
-            .await
-            .unwrap();
+        let response = complete_exchange(
+            &ctx,
+            info,
+            &provider,
+            &attempt,
+            Audience::Api,
+            true,
+            upstream,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             response.idp_token,
@@ -2260,6 +2350,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             true,
             mock_upstream_tokens(),
         )
@@ -2312,6 +2403,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let mut attempt_store = MockLoginAttemptStore::new();
@@ -2388,6 +2480,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             false,
             UpstreamTokens::default(),
         )
@@ -2424,6 +2517,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             false,
             mock_upstream_tokens(),
         )
@@ -2476,6 +2570,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         };
 
         let mut attempt_store = MockLoginAttemptStore::new();
@@ -2566,6 +2661,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             false,
             UpstreamTokens::default(),
         )
@@ -2612,6 +2708,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             false,
             UpstreamTokens::default(),
         )
@@ -2658,6 +2755,7 @@ mod tests {
             info,
             &provider,
             &attempt,
+            Audience::Api,
             false,
             UpstreamTokens::default(),
         )
@@ -2688,6 +2786,7 @@ mod tests {
             grant_type: grant_type.to_string(),
             code: "code".to_string(),
             code_verifier: "verifier".to_string(),
+            resource: None,
         };
 
         assert_eq!(
@@ -2871,6 +2970,7 @@ mod tests {
                     .to_string(),
             ),
             code_challenge_method: Some("S256".to_string()),
+            resource: None,
         }
     }
 
@@ -2960,5 +3060,191 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(OAuthErrorCode::InvalidRequest, unregistered_redirect.error);
+    }
+
+    /// A token request may only name the resource that its login attempt authorized, and a
+    /// request that names no resource is issued for the authorized one.
+    #[test]
+    fn tokens_are_issued_for_the_authorized_resource() {
+        let public_url = "https://api.example.com";
+
+        assert_eq!(
+            Audience::Api,
+            granted_audience(public_url, None, None).unwrap()
+        );
+        assert_eq!(
+            Audience::Api,
+            granted_audience(public_url, Some(public_url), Some(public_url)).unwrap()
+        );
+        assert_eq!(
+            OAuthErrorCode::InvalidTarget,
+            granted_audience(
+                public_url,
+                Some(public_url),
+                Some("https://elsewhere.example")
+            )
+            .unwrap_err()
+            .error
+        );
+
+        #[cfg(feature = "mcp")]
+        {
+            let mcp = "https://api.example.com/mcp";
+            assert_eq!(
+                Audience::Mcp,
+                granted_audience(public_url, Some(mcp), None).unwrap()
+            );
+            assert_eq!(
+                Audience::Mcp,
+                granted_audience(public_url, Some(mcp), Some(mcp)).unwrap()
+            );
+            assert_eq!(
+                OAuthErrorCode::InvalidTarget,
+                granted_audience(public_url, Some(mcp), Some(public_url))
+                    .unwrap_err()
+                    .error
+            );
+            assert_eq!(
+                OAuthErrorCode::InvalidTarget,
+                granted_audience(public_url, Some(public_url), Some(mcp))
+                    .unwrap_err()
+                    .error
+            );
+        }
+    }
+
+    /// A login may request the REST API through any provider, the MCP endpoint only through the
+    /// MCP provider, and no other resource.
+    #[tokio::test]
+    async fn logins_request_resources_their_provider_serves() {
+        #[allow(unused_mut)]
+        let mut ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let public_url = ctx.public_url().to_string();
+
+        assert_eq!(
+            Audience::Api,
+            authorized_audience(&ctx, &OAuthProviderName::Google, None).unwrap()
+        );
+        assert_eq!(
+            Audience::Api,
+            authorized_audience(&ctx, &OAuthProviderName::Google, Some(&public_url)).unwrap()
+        );
+        assert_eq!(
+            OAuthErrorCode::InvalidTarget,
+            authorized_audience(
+                &ctx,
+                &OAuthProviderName::Google,
+                Some("https://elsewhere.example")
+            )
+            .unwrap_err()
+            .error
+        );
+
+        #[cfg(feature = "mcp")]
+        {
+            let mcp = format!("{public_url}/mcp");
+            assert_eq!(
+                OAuthErrorCode::InvalidTarget,
+                authorized_audience(&ctx, &OAuthProviderName::Google, Some(&mcp))
+                    .unwrap_err()
+                    .error,
+                "The MCP endpoint is refused while no MCP provider is configured"
+            );
+
+            ctx.insert_mcp_oauth_provider(
+                OAuthProviderName::GitHub,
+                Box::new(|| Box::new(NoOpOAuthProvider::new())),
+            );
+            assert_eq!(
+                Audience::Mcp,
+                authorized_audience(&ctx, &OAuthProviderName::GitHub, Some(&mcp)).unwrap()
+            );
+            assert_eq!(
+                OAuthErrorCode::InvalidTarget,
+                authorized_audience(&ctx, &OAuthProviderName::Google, Some(&mcp))
+                    .unwrap_err()
+                    .error
+            );
+        }
+    }
+
+    /// The login attempt records the resource that the login authorized, and a resource that
+    /// the provider does not serve is redirected to the client as invalid_target.
+    #[tokio::test]
+    async fn login_attempts_record_their_resource() {
+        let (mut ctx, client, _) = mock_client().await;
+        let client_id = client.id;
+        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
+        let public_url = ctx.public_url().to_string();
+
+        let mut client_store = MockOAuthClientStore::new();
+        client_store
+            .expect_get()
+            .returning(move |_, _| Ok(Some(client.clone())));
+        let mut attempt_store = MockLoginAttemptStore::new();
+        let expected_resource = public_url.clone();
+        attempt_store
+            .expect_upsert()
+            .times(1)
+            .withf(move |attempt| attempt.resource.as_deref() == Some(expected_resource.as_str()))
+            .returning(|attempt| {
+                Ok(LoginAttempt {
+                    id: attempt.id,
+                    attempt_state: attempt.attempt_state,
+                    client_id: attempt.client_id,
+                    redirect_uri: attempt.redirect_uri,
+                    state: attempt.state,
+                    pkce_challenge: attempt.pkce_challenge,
+                    pkce_challenge_method: attempt.pkce_challenge_method,
+                    resource: attempt.resource,
+                    ..mock_completed_attempt()
+                })
+            });
+        let mut storage = MockStorage::new();
+        storage.oauth_client_store = Some(Arc::new(client_store));
+        storage.login_attempt_store = Some(Arc::new(attempt_store));
+        ctx.set_storage(Arc::new(storage));
+
+        authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(authorization_query(client_id, &redirect_uri)),
+        )
+        .await
+        .unwrap();
+
+        let refused = authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(super::AuthorizationQueryForm {
+                resource: Some("https://elsewhere.example".to_string()),
+                ..authorization_query(client_id, &redirect_uri)
+            }),
+        )
+        .await
+        .unwrap()
+        .to_result()
+        .unwrap();
+        let location =
+            url::Url::parse(refused.headers().get(LOCATION).unwrap().to_str().unwrap()).unwrap();
+        assert!(
+            location
+                .query_pairs()
+                .any(|(key, value)| key == "error" && value == "invalid_target")
+        );
+    }
+
+    /// The resource of a provider code exchange is passed on to the authorization code grant.
+    #[test]
+    fn code_exchanges_carry_their_resource() {
+        let request = AuthorizationCodeRequest::try_from(OAuthAuthzCodeExchangeBody {
+            redirect_uri: "https://client/callback".to_string(),
+            grant_type: "authorization_code".to_string(),
+            code: "code".to_string(),
+            code_verifier: "verifier".to_string(),
+            resource: Some("https://api.example.com".to_string()),
+        })
+        .unwrap();
+        assert_eq!(Some("https://api.example.com"), request.resource.as_deref());
     }
 }

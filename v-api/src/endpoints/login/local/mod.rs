@@ -12,7 +12,7 @@ use uuid::Uuid;
 use v_model::permissions::PermissionStorage;
 
 use crate::{
-    authn::jwt::UserClaims,
+    authn::{audience::Audience, jwt::UserClaims},
     context::ApiContext,
     endpoints::login::{
         ExternalUserId, UserInfo,
@@ -66,6 +66,7 @@ where
                 &api_user_provider.id,
                 Uuid::new_v4(),
                 vec!["full".to_string()],
+                Audience::Api,
                 Utc::now() + Duration::seconds(60 * 60),
             ),
         )

@@ -17,6 +17,7 @@ use v_model::{LoginAttempt, permissions::PermissionStorage};
 
 use super::OAuthProvider;
 use crate::{
+    authn::audience::Audience,
     context::VContext,
     endpoints::login::UserInfo,
     permissions::{VAppPermission, VPermission},
@@ -85,6 +86,7 @@ pub(crate) async fn complete_exchange<T>(
     mut info: UserInfo,
     provider: &dyn OAuthProvider,
     attempt: &LoginAttempt,
+    audience: Audience,
     request_idp_token: bool,
     upstream: UpstreamTokens,
 ) -> Result<AccessTokenResponse, HttpError>
@@ -123,12 +125,13 @@ where
         .collect::<Vec<_>>();
 
     let token = ctx
-        .generate_access_token(
+        .generate_access_token_for(
             &ctx.builtin_registration_user(),
             &api_user_info.user.id,
             &api_user_provider.id,
             attempt.client_id.into_untyped_uuid(),
             scope,
+            audience,
         )
         .await?;
 

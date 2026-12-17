@@ -5,9 +5,10 @@
 use async_trait::async_trait;
 use auth::AuthContext;
 use chrono::{TimeDelta, Utc};
-use dropshot::{ClientErrorStatusCode, HttpError, RequestContext, ServerContext};
+use dropshot::{ClientErrorStatusCode, HttpError, RequestContext, RequestInfo, ServerContext};
 use jsonwebtoken::jwk::JwkSet;
 use newtype_uuid::{GenericUuid, TypedUuid};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(feature = "sagas")]
@@ -42,6 +43,7 @@ use v_model::{
 use crate::{
     authn::{
         AuthError, AuthToken, Sign, SigningKeyError, VerificationResult, Verify,
+        audience::Audience,
         client_assertion::AssertionPolicy,
         jwt::{
             DEFAULT_JWT_EXPIRATION, JwtSigner, JwtSignerError, ServiceAccountClaims, UserClaims,
@@ -512,6 +514,17 @@ where
         client_id: Uuid,
         scope: Vec<String>,
     ) -> UserClaims {
+        self.generate_claims_for(api_user, api_user_provider, client_id, scope, Audience::Api)
+    }
+
+    fn generate_claims_for(
+        &self,
+        api_user: &TypedUuid<UserId>,
+        api_user_provider: &TypedUuid<UserProviderId>,
+        client_id: Uuid,
+        scope: Vec<String>,
+        audience: Audience,
+    ) -> UserClaims {
         let expires_at =
             Utc::now() + TimeDelta::try_seconds(self.auth.default_jwt_expiration()).unwrap();
         UserClaims::new(
@@ -521,6 +534,7 @@ where
             api_user_provider,
             client_id,
             scope,
+            audience,
             expires_at,
         )
     }
@@ -552,6 +566,26 @@ where
     #[cfg(feature = "mcp")]
     pub fn mcp_provider(&self) -> Option<&OAuthProviderName> {
         self.mcp_provider.as_ref()
+    }
+
+    /// Get the audience of the resource that the request was sent to
+    pub fn audience(&self, request: &RequestInfo) -> Audience {
+        // The path is read the same way that the router reads it, so every
+        // path that is routed to an endpoint names the same resource. This is
+        // somewhat unfortunate, but the worse case is a mismatch with dropshot.
+        let path = request
+            .uri()
+            .path()
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| percent_decode_str(segment).decode_utf8_lossy())
+            .fold(String::new(), |path, segment| path + "/" + &segment);
+
+        Audience::for_resource(
+            &self.public_url,
+            Some(&format!("{}{path}", self.public_url)),
+        )
+        .unwrap_or(Audience::Api)
     }
 
     pub async fn get_oauth_provider(
@@ -727,7 +761,7 @@ where
         }
     }
 
-    /// Issues an access token to a user through the named client
+    /// Issue an access token for the REST API to a user through the named client
     pub async fn generate_access_token(
         &self,
         caller: &Caller<T>,
@@ -736,7 +770,29 @@ where
         client_id: Uuid,
         scope: Vec<String>,
     ) -> Result<RegisteredAccessToken, ApiError> {
-        let claims = self.generate_claims(api_user, api_user_provider, client_id, scope);
+        self.generate_access_token_for(
+            caller,
+            api_user,
+            api_user_provider,
+            client_id,
+            scope,
+            Audience::Api,
+        )
+        .await
+    }
+
+    /// Issue an access token for the audience to a user through the named client
+    pub(crate) async fn generate_access_token_for(
+        &self,
+        caller: &Caller<T>,
+        api_user: &TypedUuid<UserId>,
+        api_user_provider: &TypedUuid<UserProviderId>,
+        client_id: Uuid,
+        scope: Vec<String>,
+        audience: Audience,
+    ) -> Result<RegisteredAccessToken, ApiError> {
+        let claims =
+            self.generate_claims_for(api_user, api_user_provider, client_id, scope, audience);
         let token = self
             .user
             .register_access_token(caller, self.jwt_signer(), api_user, &claims)
@@ -1322,6 +1378,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::authn::audience::Audience;
     use chrono::{TimeDelta, Utc};
     use mockall::predicate::eq;
     use newtype_uuid::{GenericUuid, TypedUuid};
@@ -1353,7 +1410,7 @@ mod tests {
         util::tests::{MockKey, mock_key},
     };
 
-    use dropshot::HttpError;
+    use dropshot::{HttpError, RequestInfo};
 
     use super::{
         PresetGroupConfig, UnauthenticatedCaller, VContext, VContextCallerError,
@@ -1396,6 +1453,7 @@ mod tests {
                 &provider.id,
                 Uuid::new_v4(),
                 scope,
+                Audience::Api,
                 Utc::now().add(TimeDelta::try_seconds(300).unwrap()),
             ))
             .await
@@ -1681,6 +1739,7 @@ mod tests {
                 &TypedUuid::new_v4(),
                 Uuid::new_v4(),
                 vec![],
+                Audience::Api,
                 Utc::now().add(TimeDelta::try_seconds(300).unwrap()),
             ))
             .await
@@ -1690,6 +1749,95 @@ mod tests {
             .unwrap()
             .into();
         assert!(matches!(user, AuthToken::User(UserToken::Session(_))));
+    }
+
+    /// A request is served for the audience of the resource that it was sent to, however the
+    /// path to that resource is written.
+    #[tokio::test]
+    async fn requests_are_served_for_the_resource_they_were_sent_to() {
+        let ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let request = |path: &str| {
+            RequestInfo::new(
+                &http::Request::builder().uri(path).body(()).unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+        };
+
+        assert_eq!(Audience::Api, ctx.audience(&request("/")));
+        assert_eq!(Audience::Api, ctx.audience(&request("/self")));
+        assert_eq!(Audience::Api, ctx.audience(&request("/mcp/other")));
+        assert_eq!(Audience::Api, ctx.audience(&request("/mcp%2Fother")));
+
+        #[cfg(feature = "mcp")]
+        for path in ["/mcp", "/mcp/", "//mcp", "/%6Dcp", "/mcp?session=1"] {
+            assert_eq!(Audience::Mcp, ctx.audience(&request(path)), "{path}");
+        }
+    }
+
+    /// A token is only accepted by the resource that it was issued for.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn tokens_are_only_accepted_by_their_audience() {
+        let ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let token = async |audience| {
+            ctx.sign_jwt(&UserClaims::new(
+                &ctx,
+                None,
+                &TypedUuid::new_v4(),
+                &TypedUuid::new_v4(),
+                Uuid::new_v4(),
+                vec![],
+                audience,
+                Utc::now().add(TimeDelta::try_seconds(300).unwrap()),
+            ))
+            .await
+        };
+
+        let api_token = token(Audience::Api).await.unwrap();
+        let mcp_token = token(Audience::Mcp).await.unwrap();
+
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &api_token, Audience::Api)
+                .await
+                .is_ok()
+        );
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &api_token, Audience::Mcp)
+                .await
+                .is_err()
+        );
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &mcp_token, Audience::Mcp)
+                .await
+                .is_ok()
+        );
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &mcp_token, Audience::Api)
+                .await
+                .is_err()
+        );
+    }
+
+    /// An API key is accepted by the REST API and refused by the MCP resource.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn api_keys_are_only_accepted_by_the_api() {
+        use crate::authn::key::{KEY_SECRET_LEN, RawKey};
+        use secrecy::ExposeSecret;
+
+        let ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let key = RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4())
+            .sign(ctx.signer())
+            .await
+            .unwrap()
+            .key();
+        let key = key.expose_secret();
+
+        assert!(matches!(
+            AuthToken::decode(&ctx, key, Audience::Api).await,
+            Ok(AuthToken::User(UserToken::ApiKey(_)))
+        ));
+        assert!(AuthToken::decode(&ctx, key, Audience::Mcp).await.is_err());
     }
 
     /// A service account caller holds the permissions of its service account, and is never a user

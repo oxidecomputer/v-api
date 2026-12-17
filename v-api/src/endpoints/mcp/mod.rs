@@ -34,7 +34,6 @@ pub struct AuthorizationServerMetadata {
     grant_types_supported: Vec<String>,
     code_challenge_methods_supported: Vec<String>,
     token_endpoint_auth_methods_supported: Vec<String>,
-    token_endpoint_auth_signing_alg_values_supported: Vec<String>,
 }
 
 impl AuthorizationServerMetadata {
@@ -56,10 +55,8 @@ impl AuthorizationServerMetadata {
             token_endpoint_auth_methods_supported: vec![
                 "client_secret_basic".to_string(),
                 "client_secret_post".to_string(),
-                "private_key_jwt".to_string(),
                 "none".to_string(),
             ],
-            token_endpoint_auth_signing_alg_values_supported: vec!["ES384".to_string()],
         }
     }
 }
@@ -123,10 +120,8 @@ mod tests {
                 "token_endpoint_auth_methods_supported": [
                     "client_secret_basic",
                     "client_secret_post",
-                    "private_key_jwt",
                     "none",
                 ],
-                "token_endpoint_auth_signing_alg_values_supported": ["ES384"],
             })
         );
     }

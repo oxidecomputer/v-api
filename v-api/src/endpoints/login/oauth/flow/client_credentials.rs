@@ -22,6 +22,9 @@ pub struct ClientCredentialsRequest {
     /// scope means no permissions. Use "full" for every permission the service
     /// account holds.
     pub scope: Option<String>,
+    /// A resource indicator (RFC 8707 §2). Client credentials tokens are only
+    /// issued for the REST API, so any resource is refused.
+    pub resource: Option<String>,
 }
 
 /// A client credentials grant along with the JWT assertion (RFC 7523 §2.2) that
@@ -33,10 +36,19 @@ pub struct ClientCredentialsGrant {
 
 impl ClientCredentialsRequest {
     /// Get the grant of the request for the client that sent the assertion
-    pub(crate) fn grant(self, assertion: ClientAssertion) -> ClientCredentialsGrant {
-        ClientCredentialsGrant {
-            scope: self.scope,
-            assertion,
+    pub(crate) fn grant(
+        self,
+        assertion: ClientAssertion,
+    ) -> Result<ClientCredentialsGrant, OAuthErrorResponse> {
+        match self.resource {
+            None => Ok(ClientCredentialsGrant {
+                scope: self.scope,
+                assertion,
+            }),
+            Some(_) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidTarget,
+                Some("Client credentials grants do not accept a resource"),
+            )),
         }
     }
 }
@@ -319,8 +331,10 @@ mod tests {
     fn grant(scope: Option<&str>, assertion: ClientAssertion) -> ClientCredentialsGrant {
         ClientCredentialsRequest {
             scope: scope.map(|scope| scope.to_string()),
+            resource: None,
         }
         .grant(assertion)
+        .unwrap()
     }
 
     /// The credentials of a request that authenticates with `assertion` and names `client_id`
@@ -554,5 +568,19 @@ mod tests {
 
         assert_eq!(0, fixture.recorded_assertions());
         assert!(fixture.recorded.lock().unwrap().tokens.is_empty());
+    }
+
+    /// Client credentials tokens are only issued for the REST API, so a request that names any
+    /// resource is refused.
+    #[test]
+    fn client_credentials_refuse_resources() {
+        let refused = ClientCredentialsRequest {
+            scope: None,
+            resource: Some("https://api.example.com".to_string()),
+        }
+        .grant(asserted(None, "assertion".to_string()))
+        .err()
+        .unwrap();
+        assert_eq!(super::OAuthErrorCode::InvalidTarget, refused.error);
     }
 }

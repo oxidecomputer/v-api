@@ -80,10 +80,10 @@ impl TokenGrant {
                 request.grant(credentials.try_into()?, request_idp_token),
             )),
             TokenRequest::ClientCredentials(request) => Ok(Self::ClientCredentials(
-                request.grant(credentials.try_into()?),
+                request.grant(credentials.try_into()?)?,
             )),
             TokenRequest::DeviceCode(request) => Ok(Self::DeviceCode(
-                request.grant(DeviceClient::try_from(credentials)?),
+                request.grant(DeviceClient::try_from(credentials)?)?,
             )),
             TokenRequest::Unsupported => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::UnsupportedGrantType,
@@ -307,6 +307,7 @@ mod tests {
             grant_type: "authorization_code".to_string(),
             device_code: None,
             provider_device_code: None,
+            resource: None,
         }
     }
 
