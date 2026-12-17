@@ -5,8 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-default = ["sagas"]
+default = ["mcp", "sagas"]
 local-dev = []
+mcp = []
 metrics = ["v-api-telemetry"]
 sagas = ["slog", "steno", "v-api-permission-derive/sagas", "v-model/sagas"]
 

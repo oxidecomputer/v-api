@@ -8,6 +8,8 @@ pub mod group;
 pub mod handlers;
 pub mod login;
 pub mod mappers;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 #[cfg(feature = "sagas")]

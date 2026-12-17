@@ -1032,6 +1032,35 @@ mod macros {
         };
     }
 
+    #[cfg(feature = "mcp")]
+    #[macro_export]
+    macro_rules! v_mcp_endpoints {
+        ($context_type:ident) => {
+            use v_api::endpoints::mcp::{oauth_authorization_server_op, AuthorizationServerMetadata};
+
+            /// Retrieve the OAuth authorization server metadata
+            #[endpoint {
+                method = GET,
+                path = "/.well-known/oauth-authorization-server",
+            }]
+            pub async fn oauth_authorization_server(
+                rqctx: RequestContext<$context_type>,
+            ) -> Result<HttpResponseOk<AuthorizationServerMetadata>, HttpError> {
+                oauth_authorization_server_op(&rqctx).await
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[macro_export]
+    macro_rules! inject_v_mcp_endpoints {
+        ($api:ident) => {
+            // MCP endpoints
+            $api.register(oauth_authorization_server)
+                .expect("Failed to register endpoint");
+        };
+    }
+
     #[cfg(feature = "metrics")]
     #[macro_export]
     macro_rules! v_metrics_endpoints {
