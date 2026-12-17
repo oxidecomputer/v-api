@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use newtype_uuid::TypedUuid;
+use secrecy::{ExposeSecret, SecretString};
 use std::{collections::HashMap, sync::Arc};
 use thiserror::Error;
 use v_model::{
@@ -23,10 +24,13 @@ use v_model::{
 use crate::{
     VApiStorage,
     authn::{
+        Verify,
         client_assertion::{AssertionError, AssertionPolicy, CLOCK_SKEW, UnverifiedAssertion},
         client_key::{ClientKeyError, JwkThumbprint},
         jwt::{JwtSigner, JwtSignerError, ServiceAccountClaims},
+        key::{KEY_SECRET_LEN, RawKey},
     },
+    endpoints::login::oauth::CheckOAuthClient,
     permissions::{VAppPermission, VPermission},
     response::{
         OptionalResource, ResourceError, ResourceResult, resource_conflict, resource_restricted,
@@ -50,8 +54,14 @@ pub enum OAuthError {
 pub enum ClientAuthenticationError {
     #[error(transparent)]
     Assertion(#[from] AssertionError),
-    #[error("Assertion names a client that does not exist")]
+    #[error("Client does not exist")]
     UnknownClient,
+    #[error("Redirect URI is not registered to the client")]
+    UnknownRedirectUri,
+    #[error("Client secret is malformed")]
+    MalformedSecret,
+    #[error("Client secret does not belong to the client")]
+    InvalidSecret,
     #[error("Assertion names a key that the client does not hold")]
     UnknownKey,
     #[error("Request names a different client than the one that signed the assertion")]
@@ -201,6 +211,60 @@ where
                 .optional()
         } else {
             resource_restricted()
+        }
+    }
+
+    /// Get the client that the redirect URI is registered to
+    pub async fn get_registered_client(
+        &self,
+        caller: &Caller<T>,
+        id: &TypedUuid<OAuthClientId>,
+        redirect_uri: &str,
+    ) -> Result<OAuthClient, ClientAuthenticationError> {
+        let client = self
+            .get_oauth_client(caller, id)
+            .await
+            .map_err(|err| match err {
+                ResourceError::DoesNotExist => ClientAuthenticationError::UnknownClient,
+                ResourceError::InternalError(OAuthError::StoreError(err)) => {
+                    ClientAuthenticationError::Storage(err)
+                }
+                err => {
+                    tracing::error!(?err, "Failed to read a registered client");
+                    ClientAuthenticationError::Restricted
+                }
+            })?;
+
+        if client.is_redirect_uri_valid(redirect_uri) {
+            Ok(client)
+        } else {
+            Err(ClientAuthenticationError::UnknownRedirectUri)
+        }
+    }
+
+    /// Authenticate a client that the redirect URI is registered to by one of its secrets
+    pub async fn authenticate_client_secret<V>(
+        &self,
+        caller: &Caller<T>,
+        id: &TypedUuid<OAuthClientId>,
+        secret: &SecretString,
+        redirect_uri: &str,
+        verifier: &V,
+    ) -> Result<OAuthClient, ClientAuthenticationError>
+    where
+        V: Verify,
+    {
+        let client = self.get_registered_client(caller, id, redirect_uri).await?;
+        let secret = RawKey::decode::<KEY_SECRET_LEN>(secret.expose_secret()).map_err(|err| {
+            tracing::warn!(?err, "Failed to parse OAuth client secret");
+            ClientAuthenticationError::MalformedSecret
+        })?;
+
+        if client.is_secret_valid(&secret, verifier) {
+            tracing::debug!(client_id = ?client.id, "Authenticated client by secret");
+            Ok(client)
+        } else {
+            Err(ClientAuthenticationError::InvalidSecret)
         }
     }
 

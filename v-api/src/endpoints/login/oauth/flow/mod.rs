@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use dropshot::{HttpCodedResponse, HttpError, HttpResponseHeaders, HttpResponseOk};
+use dropshot::{HttpCodedResponse, HttpError, HttpResponseHeaders};
 use http::{
     HeaderMap, HeaderValue,
     header::{CACHE_CONTROL, PRAGMA},
@@ -22,11 +22,14 @@ use crate::{
     permissions::{VAppPermission, VPermission},
 };
 use error::{OAuthErrorCode, OAuthErrorResponse};
+use token::AccessTokenResponse;
 
+pub mod client_auth;
 pub mod client_credentials;
 pub mod code;
 pub mod device_token;
 pub mod error;
+pub mod token;
 
 pub use code::OAuthAuthzCodeExchangeResponse;
 
@@ -84,7 +87,7 @@ pub(crate) async fn complete_exchange<T>(
     attempt: &LoginAttempt,
     request_idp_token: bool,
     upstream: UpstreamTokens,
-) -> Result<HttpResponseOk<OAuthAuthzCodeExchangeResponse>, HttpError>
+) -> Result<AccessTokenResponse, HttpError>
 where
     T: VAppPermission + PermissionStorage,
 {
@@ -129,7 +132,7 @@ where
         )
         .await?;
 
-    Ok(HttpResponseOk(OAuthAuthzCodeExchangeResponse {
+    Ok(AccessTokenResponse {
         token_type: "Bearer".to_string(),
         access_token: token.signed_token,
         expires_in: token.expires_in,
@@ -147,7 +150,7 @@ where
         } else {
             None
         },
-    }))
+    })
 }
 
 /// Determine if a user is allowed to retrieve the IdP token based on whether it was

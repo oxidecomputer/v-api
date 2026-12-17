@@ -2,173 +2,116 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use dropshot::{
-    ErrorStatusCode, HttpError, HttpResponseHeaders, HttpResponseOk, RequestContext, TypedBody,
-};
-use http::header::AUTHORIZATION;
-use newtype_uuid::TypedUuid;
+use dropshot::HttpError;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use tracing::instrument;
-use v_model::{OAuthClientId, permissions::PermissionStorage};
+use serde::Deserialize;
+use v_model::permissions::PermissionStorage;
 
 use super::{
+    client_auth::{ClientAssertion, ClientCredentials},
     error::{OAuthErrorCode, OAuthErrorResponse},
-    requested_scope, token_response,
+    requested_scope,
+    token::AccessTokenResponse,
 };
-use crate::{
-    authn::client_assertion::JWT_BEARER_ASSERTION_TYPE,
-    context::{ApiContext, ClientAuthenticationError, VContext},
-    permissions::VAppPermission,
-    secrets::OpenApiSecretString,
-};
+use crate::{context::VContext, permissions::VAppPermission};
 
-/// A client credentials token request (RFC 6749 §4.4.2) where the client authenticates with a
-/// JWT assertion (RFC 7523 §2.2)
+/// A client credentials token request (RFC 6749 §4.4.2)
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ClientCredentialsTokenBody {
-    pub grant_type: String,
-    /// Space delimited scopes that narrow what the token may do. An absent scope means no
-    /// permissions. Use "full" for every permission the service account holds.
+pub struct ClientCredentialsRequest {
+    /// Space delimited scopes that narrow what the token may do. An absent
+    /// scope means no permissions. Use "full" for every permission the service
+    /// account holds.
     pub scope: Option<String>,
-    pub client_assertion_type: Option<String>,
-    pub client_assertion: Option<String>,
-    /// Optional. When present it must name the client that issued the assertion.
-    pub client_id: Option<TypedUuid<OAuthClientId>>,
-    /// Never accepted. It is only read so that a request carrying it can be refused.
-    pub client_secret: Option<OpenApiSecretString>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
-pub struct ClientCredentialsTokenResponse {
-    pub access_token: String,
-    pub token_type: String,
-    pub expires_in: i64,
-    /// The scope granted to the access token per RFC 6749 §5.1
-    pub scope: String,
+/// A client credentials grant along with the JWT assertion (RFC 7523 §2.2) that
+/// the client is authenticating with
+pub struct ClientCredentialsGrant {
+    scope: Option<String>,
+    assertion: ClientAssertion,
 }
 
-fn invalid_request(description: &str) -> OAuthErrorResponse {
-    OAuthErrorResponse::new(OAuthErrorCode::InvalidRequest, Some(description))
-}
-
-fn invalid_client(description: &str) -> OAuthErrorResponse {
-    OAuthErrorResponse::new(OAuthErrorCode::InvalidClient, Some(description))
-        .with_status(ErrorStatusCode::UNAUTHORIZED)
-}
-
-/// The client assertion a token request authenticates with.
-///
-/// The request must ask for the client credentials grant with a JWT assertion. A client
-/// authenticates in exactly one way, so a request that also carries basic credentials, a bearer
-/// token, or a client secret is refused rather than authenticated by whichever of them happens to
-/// be checked. A caller supplying any of those has misunderstood how assertions work against this
-/// API.
-fn client_assertion<'a>(
-    headers: &http::HeaderMap,
-    body: &'a ClientCredentialsTokenBody,
-) -> Result<&'a str, OAuthErrorResponse> {
-    if body.grant_type != "client_credentials" {
-        Err(OAuthErrorResponse::new(
-            OAuthErrorCode::UnsupportedGrantType,
-            None,
-        ))
-    } else if body.client_assertion_type.as_deref() != Some(JWT_BEARER_ASSERTION_TYPE) {
-        Err(invalid_request(
-            "client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-        ))
-    } else if headers.contains_key(AUTHORIZATION) || body.client_secret.is_some() {
-        Err(invalid_request(
-            "Clients must authenticate only with a client assertion",
-        ))
-    } else {
-        body.client_assertion
-            .as_deref()
-            .ok_or_else(|| invalid_request("Missing client_assertion"))
+impl ClientCredentialsRequest {
+    /// Get the grant of the request for the client that sent the assertion
+    pub(crate) fn grant(self, assertion: ClientAssertion) -> ClientCredentialsGrant {
+        ClientCredentialsGrant {
+            scope: self.scope,
+            assertion,
+        }
     }
 }
 
-#[instrument(skip(rqctx, body), err(Debug))]
-pub async fn client_credentials_token_op<T>(
-    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
-    body: TypedBody<ClientCredentialsTokenBody>,
-) -> Result<HttpResponseHeaders<HttpResponseOk<ClientCredentialsTokenResponse>>, OAuthErrorResponse>
-where
-    T: VAppPermission + PermissionStorage,
-{
-    Ok(token_response(
-        client_credentials_token_inner(rqctx.v_ctx(), rqctx.request.headers(), body.into_inner())
-            .await?,
-    ))
+impl TryFrom<Option<ClientCredentials>> for ClientAssertion {
+    type Error = OAuthErrorResponse;
+
+    fn try_from(credentials: Option<ClientCredentials>) -> Result<Self, Self::Error> {
+        match credentials {
+            Some(ClientCredentials::Assertion(assertion)) => Ok(assertion),
+            Some(_) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Clients must authenticate only with a client assertion"),
+            )),
+            None => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Missing client_assertion"),
+            )),
+        }
+    }
 }
 
-/// Issues a service account token to a client that authenticates with a signed assertion.
-pub async fn client_credentials_token_inner<T>(
-    ctx: &VContext<T>,
-    headers: &http::HeaderMap,
-    body: ClientCredentialsTokenBody,
-) -> Result<HttpResponseOk<ClientCredentialsTokenResponse>, OAuthErrorResponse>
-where
-    T: VAppPermission + PermissionStorage,
-{
-    let assertion = client_assertion(headers, &body)?;
-    let scope = requested_scope::<T>(body.scope.as_deref())?;
+impl ClientCredentialsGrant {
+    /// Issue a service account token to a client that authenticates with a
+    /// signed assertion. When the client sends its id the id must name the
+    /// client that issued the assertion.
+    pub(crate) async fn exchange<T>(
+        self,
+        ctx: &VContext<T>,
+    ) -> Result<AccessTokenResponse, OAuthErrorResponse>
+    where
+        T: VAppPermission + PermissionStorage,
+    {
+        let scope = requested_scope::<T>(self.scope.as_deref())?;
 
-    let registration_user = ctx.builtin_registration_user();
-    let client = ctx
-        .oauth
-        .authenticate_client(
-            &registration_user,
-            assertion,
-            body.client_id.as_ref(),
-            &ctx.client_assertion_policy(),
-        )
-        .await
-        .map_err(|err| match err {
-            ClientAuthenticationError::Storage(err) => {
-                tracing::error!(?err, "Failed to authenticate client");
-                OAuthErrorResponse::new(OAuthErrorCode::ServerError, None)
-            }
-            ClientAuthenticationError::Restricted => {
-                tracing::error!("Registration user is not allowed to authenticate clients");
-                OAuthErrorResponse::new(OAuthErrorCode::ServerError, None)
-            }
-            ClientAuthenticationError::ClientMismatch => {
-                tracing::info!("Refused client assertion for a different client");
-                invalid_client("client_id does not match the client that issued the assertion")
-            }
-            err => {
-                tracing::info!(?err, "Refused client assertion");
-                invalid_client("Client authentication failed")
-            }
-        })?;
+        let registration_user = ctx.builtin_registration_user();
+        let client = ctx
+            .oauth
+            .authenticate_client(
+                &registration_user,
+                self.assertion.assertion(),
+                self.assertion.client_id().as_ref(),
+                &ctx.client_assertion_policy(),
+            )
+            .await?;
 
-    let token = ctx
-        .generate_service_account_token(
-            &registration_user,
-            &client.id,
-            scope
-                .split(' ')
-                .filter(|scope| !scope.is_empty())
-                .map(|scope| scope.to_string())
-                .collect(),
-        )
-        .await
-        .map_err(HttpError::from)?;
+        let token = ctx
+            .generate_service_account_token(
+                &registration_user,
+                &client.id,
+                scope
+                    .split(' ')
+                    .filter(|scope| !scope.is_empty())
+                    .map(|scope| scope.to_string())
+                    .collect(),
+            )
+            .await
+            .map_err(HttpError::from)?;
 
-    Ok(HttpResponseOk(ClientCredentialsTokenResponse {
-        access_token: token.signed_token,
-        token_type: "Bearer".to_string(),
-        expires_in: token.expires_in,
-        scope,
-    }))
+        Ok(AccessTokenResponse {
+            access_token: token.signed_token,
+            token_type: "Bearer".to_string(),
+            expires_in: token.expires_in,
+            scope,
+            idp_token: None,
+            idp_refresh_token: None,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
     use dropshot::HttpResponseError;
-    use http::{HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION};
+    use http::StatusCode;
     use newtype_uuid::TypedUuid;
     use serde_json::json;
     use std::{
@@ -186,8 +129,8 @@ mod tests {
     };
 
     use super::{
-        ClientCredentialsTokenBody, JWT_BEARER_ASSERTION_TYPE, OAuthErrorResponse,
-        client_credentials_token_inner,
+        AccessTokenResponse, ClientAssertion, ClientCredentialsGrant, ClientCredentialsRequest,
+        OAuthErrorResponse,
     };
     use crate::{
         VContext,
@@ -198,8 +141,10 @@ mod tests {
             jwt::{Jwt, TokenClaims},
         },
         context::test_mocks::{MockStorage, mock_context},
+        endpoints::login::oauth::flow::client_auth::{
+            ClientCredentials, ClientSecret, PublicClient, SecretSource,
+        },
         permissions::VPermission,
-        secrets::OpenApiSecretString,
     };
 
     /// What the token endpoint wrote to storage
@@ -370,33 +315,17 @@ mod tests {
         }
     }
 
-    /// A well formed request from `client_id` carrying `assertion`
-    fn request_from(
-        client_id: TypedUuid<OAuthClientId>,
-        assertion: String,
-        scope: Option<&str>,
-    ) -> ClientCredentialsTokenBody {
-        ClientCredentialsTokenBody {
-            grant_type: "client_credentials".to_string(),
+    /// A grant for `scope` that authenticates with `assertion`
+    fn grant(scope: Option<&str>, assertion: ClientAssertion) -> ClientCredentialsGrant {
+        ClientCredentialsRequest {
             scope: scope.map(|scope| scope.to_string()),
-            client_assertion_type: Some(JWT_BEARER_ASSERTION_TYPE.to_string()),
-            client_assertion: Some(assertion),
-            client_id: Some(client_id),
-            client_secret: None,
         }
+        .grant(assertion)
     }
 
-    fn no_headers() -> HeaderMap {
-        HeaderMap::new()
-    }
-
-    fn basic_auth() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_static("Basic Y2xpZW50OnNlY3JldA=="),
-        );
-        headers
+    /// The credentials of a request that authenticates with `assertion` and names `client_id`
+    fn asserted(client_id: Option<TypedUuid<OAuthClientId>>, assertion: String) -> ClientAssertion {
+        ClientAssertion::new(client_id, assertion)
     }
 
     /// The `error` member of the response body a failed request is answered with
@@ -420,9 +349,21 @@ mod tests {
             self.key.assertion_for(self.client_id)
         }
 
-        /// A well formed request from the client under test carrying `assertion`
-        fn request(&self, assertion: String, scope: Option<&str>) -> ClientCredentialsTokenBody {
-            request_from(self.client_id, assertion, scope)
+        /// The credentials of a request that authenticates with `assertion` as the client under
+        /// test
+        fn credentials(&self, assertion: String) -> ClientAssertion {
+            asserted(Some(self.client_id), assertion)
+        }
+
+        /// Exchange `assertion` for a token as the client under test
+        async fn exchange(
+            &self,
+            assertion: String,
+            scope: Option<&str>,
+        ) -> Result<AccessTokenResponse, OAuthErrorResponse> {
+            grant(scope, self.credentials(assertion))
+                .exchange(&self.ctx)
+                .await
         }
 
         fn recorded_assertions(&self) -> usize {
@@ -436,14 +377,10 @@ mod tests {
     async fn issues_a_service_account_token() {
         let fixture = fixture().await;
 
-        let response = client_credentials_token_inner(
-            &fixture.ctx,
-            &no_headers(),
-            fixture.request(fixture.assertion(), Some("group:info:w")),
-        )
-        .await
-        .unwrap()
-        .0;
+        let response = fixture
+            .exchange(fixture.assertion(), Some("group:info:w"))
+            .await
+            .unwrap();
         assert_eq!("Bearer", response.token_type);
         assert_eq!("group:info:w", response.scope);
         assert!(response.expires_in > 0);
@@ -475,92 +412,54 @@ mod tests {
         let fixture = fixture().await;
         let assertion = fixture.assertion();
 
-        let first = client_credentials_token_inner(
-            &fixture.ctx,
-            &no_headers(),
-            fixture.request(assertion.clone(), None),
-        )
-        .await;
+        let first = fixture.exchange(assertion.clone(), None).await;
         assert_eq!(StatusCode::OK, get_status(&first));
 
-        let replay = client_credentials_token_inner(
-            &fixture.ctx,
-            &no_headers(),
-            fixture.request(assertion, None),
-        )
-        .await;
-        assert_eq!(StatusCode::UNAUTHORIZED, get_status(&replay));
+        let replay = fixture.exchange(assertion, None).await;
+        assert_eq!(StatusCode::BAD_REQUEST, get_status(&replay));
         assert_eq!("invalid_client", error_code(&replay));
         assert_eq!(1, fixture.recorded.lock().unwrap().tokens.len());
     }
 
-    /// Requests that are malformed are refused before the assertion is verified, so they never
-    /// take up its jti
+    /// Only a client assertion is accepted as the credentials of a client credentials request.
+    #[test]
+    fn only_assertions_are_accepted() {
+        let client_id = TypedUuid::new_v4();
+
+        assert!(
+            ClientAssertion::try_from(Some(ClientCredentials::Assertion(asserted(
+                Some(client_id),
+                "assertion".to_string()
+            ))))
+            .is_ok()
+        );
+
+        for credentials in [
+            None,
+            Some(ClientCredentials::Public(PublicClient::new(client_id))),
+            Some(ClientCredentials::Secret(ClientSecret::new(
+                client_id,
+                "secret".to_string().into(),
+                SecretSource::Body,
+            ))),
+        ] {
+            let result = ClientAssertion::try_from(credentials);
+            assert_eq!(StatusCode::BAD_REQUEST, get_status(&result));
+            assert_eq!("invalid_client", error_code(&result));
+        }
+    }
+
+    /// A request for an unknown scope is refused before the assertion is verified, so it never
+    /// takes up the jti of the assertion
     #[tokio::test]
-    async fn refuses_malformed_requests_without_using_the_assertion() {
+    async fn refuses_unknown_scopes_without_using_the_assertion() {
         let fixture = fixture().await;
 
-        let cases: Vec<(&str, HeaderMap, ClientCredentialsTokenBody)> = vec![
-            (
-                "unsupported_grant_type",
-                no_headers(),
-                ClientCredentialsTokenBody {
-                    grant_type: "authorization_code".to_string(),
-                    ..fixture.request(fixture.assertion(), None)
-                },
-            ),
-            (
-                "invalid_request",
-                no_headers(),
-                ClientCredentialsTokenBody {
-                    client_assertion_type: None,
-                    ..fixture.request(fixture.assertion(), None)
-                },
-            ),
-            (
-                "invalid_request",
-                no_headers(),
-                ClientCredentialsTokenBody {
-                    client_assertion_type: Some(
-                        "urn:ietf:params:oauth:client-assertion-type:saml2-bearer".to_string(),
-                    ),
-                    ..fixture.request(fixture.assertion(), None)
-                },
-            ),
-            (
-                "invalid_request",
-                no_headers(),
-                ClientCredentialsTokenBody {
-                    client_assertion: None,
-                    ..fixture.request(fixture.assertion(), None)
-                },
-            ),
-            (
-                "invalid_request",
-                basic_auth(),
-                fixture.request(fixture.assertion(), None),
-            ),
-            (
-                "invalid_request",
-                no_headers(),
-                ClientCredentialsTokenBody {
-                    client_secret: Some(OpenApiSecretString("secret".to_string().into())),
-                    ..fixture.request(fixture.assertion(), None)
-                },
-            ),
-            (
-                "invalid_scope",
-                no_headers(),
-                fixture.request(fixture.assertion(), Some("not-a-scope")),
-            ),
-        ];
-
-        for (expected, headers, body) in cases {
-            let result = client_credentials_token_inner(&fixture.ctx, &headers, body).await;
-            assert_eq!(StatusCode::BAD_REQUEST, get_status(&result), "{expected}");
-            assert_eq!(expected, error_code(&result));
-        }
-
+        let result = fixture
+            .exchange(fixture.assertion(), Some("not-a-scope"))
+            .await;
+        assert_eq!(StatusCode::BAD_REQUEST, get_status(&result));
+        assert_eq!("invalid_scope", error_code(&result));
         assert_eq!(0, fixture.recorded_assertions());
     }
 
@@ -571,34 +470,27 @@ mod tests {
         let fixture = fixture().await;
         let kid = &fixture.key.kid;
 
-        let requests = [
+        let credentials = [
             // A key left behind by a client that has been deleted
-            request_from(
-                fixture.orphan.client_id,
+            asserted(
+                Some(fixture.orphan.client_id),
                 fixture.orphan.assertion_for(fixture.orphan.client_id),
-                None,
             ),
             // A kid that no client holds
-            fixture.request(
-                fixture.key.key.assertion(fixture.client_id, "unknown-kid"),
-                None,
-            ),
+            fixture.credentials(fixture.key.key.assertion(fixture.client_id, "unknown-kid")),
             // Signed by a key that is not registered under the kid
-            fixture.request(TestKey::new().assertion(fixture.client_id, kid), None),
+            fixture.credentials(TestKey::new().assertion(fixture.client_id, kid)),
             // An audience other than v-api
-            fixture.request(
-                fixture.key.key.sign(&header(kid), &{
-                    let mut claims = claims(fixture.client_id);
-                    claims["aud"] = json!("https://elsewhere");
-                    claims
-                }),
-                None,
-            ),
+            fixture.credentials(fixture.key.key.sign(&header(kid), &{
+                let mut claims = claims(fixture.client_id);
+                claims["aud"] = json!("https://elsewhere");
+                claims
+            })),
         ];
 
-        for body in requests {
-            let result = client_credentials_token_inner(&fixture.ctx, &no_headers(), body).await;
-            assert_eq!(StatusCode::UNAUTHORIZED, get_status(&result));
+        for credentials in credentials {
+            let result = grant(None, credentials).exchange(&fixture.ctx).await;
+            assert_eq!(StatusCode::BAD_REQUEST, get_status(&result));
             assert_eq!("invalid_client", error_code(&result));
         }
 
@@ -614,16 +506,10 @@ mod tests {
         let fixture = fixture().await;
         let assertion = fixture.assertion();
 
-        let mismatched = client_credentials_token_inner(
-            &fixture.ctx,
-            &no_headers(),
-            ClientCredentialsTokenBody {
-                client_id: Some(TypedUuid::new_v4()),
-                ..fixture.request(assertion.clone(), None)
-            },
-        )
-        .await;
-        assert_eq!(StatusCode::UNAUTHORIZED, get_status(&mismatched));
+        let mismatched = grant(None, asserted(Some(TypedUuid::new_v4()), assertion.clone()))
+            .exchange(&fixture.ctx)
+            .await;
+        assert_eq!(StatusCode::BAD_REQUEST, get_status(&mismatched));
         assert_eq!("invalid_client", error_code(&mismatched));
         assert!(fixture.recorded.lock().unwrap().tokens.is_empty());
         assert_eq!(
@@ -633,26 +519,12 @@ mod tests {
         );
 
         // The same assertion is still usable once the request names the right client
-        let corrected = client_credentials_token_inner(
-            &fixture.ctx,
-            &no_headers(),
-            ClientCredentialsTokenBody {
-                client_id: Some(fixture.client_id),
-                ..fixture.request(assertion, None)
-            },
-        )
-        .await;
+        let corrected = fixture.exchange(assertion, None).await;
         assert_eq!(StatusCode::OK, get_status(&corrected));
 
-        let without_client_id = client_credentials_token_inner(
-            &fixture.ctx,
-            &no_headers(),
-            ClientCredentialsTokenBody {
-                client_id: None,
-                ..fixture.request(fixture.assertion(), None)
-            },
-        )
-        .await;
+        let without_client_id = grant(None, asserted(None, fixture.assertion()))
+            .exchange(&fixture.ctx)
+            .await;
         assert_eq!(StatusCode::OK, get_status(&without_client_id));
         assert_eq!(2, fixture.recorded.lock().unwrap().tokens.len());
     }
@@ -666,14 +538,14 @@ mod tests {
         let impersonation = fixture.other.assertion_for(fixture.client_id);
 
         for client_id in [fixture.client_id, fixture.other.client_id] {
-            let result = client_credentials_token_inner(
-                &fixture.ctx,
-                &no_headers(),
-                request_from(client_id, impersonation.clone(), Some("full")),
+            let result = grant(
+                Some("full"),
+                asserted(Some(client_id), impersonation.clone()),
             )
+            .exchange(&fixture.ctx)
             .await;
             assert_eq!(
-                StatusCode::UNAUTHORIZED,
+                StatusCode::BAD_REQUEST,
                 get_status(&result),
                 "{client_id:?}"
             );

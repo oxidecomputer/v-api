@@ -5,9 +5,13 @@
 use dropshot::{ErrorStatusCode, HttpError, HttpResponseError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::fmt::{Display, Formatter};
+use std::{
+    convert::Infallible,
+    fmt::{Display, Formatter},
+};
 
-use crate::{endpoints::login::LoginError, error::ApiError};
+use super::client_auth::SecretSource;
+use crate::{context::ClientAuthenticationError, endpoints::login::LoginError, error::ApiError};
 
 /// An error response as described by RFC 6749 §5.2
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
@@ -28,12 +32,14 @@ pub struct OAuthErrorResponse {
 #[serde(rename_all = "snake_case")]
 pub enum OAuthErrorCode {
     AccessDenied,
+    AuthorizationPending,
     ExpiredToken,
     InvalidClient,
     InvalidGrant,
     InvalidRequest,
     InvalidScope,
     ServerError,
+    SlowDown,
     TemporarilyUnavailable,
     UnauthorizedClient,
     UnsupportedGrantType,
@@ -68,14 +74,37 @@ impl OAuthErrorResponse {
         self.status = status;
         self
     }
+
+    /// Set the status of the error for a client secret that was sent in the source (RFC 6749
+    /// §5.2)
+    pub(crate) fn for_secret_from(self, source: SecretSource) -> Self {
+        match (source, self.error) {
+            (SecretSource::AuthorizationHeader, OAuthErrorCode::InvalidClient) => {
+                self.with_status(ErrorStatusCode::UNAUTHORIZED)
+            }
+            _ => self,
+        }
+    }
+}
+
+impl OAuthErrorCode {
+    /// Get the name that the code is sent as
+    pub(crate) fn name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|code| code.as_str().map(|code| code.to_string()))
+            .unwrap_or_default()
+    }
+
+    /// Get the code that is sent with the name
+    fn from_name(name: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(name.to_string())).ok()
+    }
 }
 
 impl Display for OAuthErrorResponse {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let code = serde_json::to_value(self.error)
-            .ok()
-            .and_then(|code| code.as_str().map(|code| code.to_string()))
-            .unwrap_or_default();
+        let code = self.error.name();
 
         match &self.error_description {
             Some(description) => write!(f, "{code}: {description}"),
@@ -90,8 +119,90 @@ impl HttpResponseError for OAuthErrorResponse {
     }
 }
 
+impl From<Infallible> for OAuthErrorResponse {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl From<ClientAuthenticationError> for OAuthErrorResponse {
+    fn from(error: ClientAuthenticationError) -> Self {
+        match error {
+            ClientAuthenticationError::Storage(err) => {
+                tracing::error!(?err, "Failed to authenticate client");
+                Self::new(OAuthErrorCode::ServerError, None)
+            }
+            ClientAuthenticationError::Restricted => {
+                tracing::error!("Registration user is not allowed to authenticate clients");
+                Self::new(OAuthErrorCode::ServerError, None)
+            }
+            ClientAuthenticationError::UnknownClient => {
+                Self::new(OAuthErrorCode::InvalidClient, Some("Unknown client id"))
+            }
+            ClientAuthenticationError::UnknownRedirectUri => {
+                Self::new(OAuthErrorCode::InvalidRequest, Some("Invalid redirect uri"))
+            }
+            ClientAuthenticationError::MalformedSecret => Self::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Malformed client secret"),
+            ),
+            ClientAuthenticationError::InvalidSecret => {
+                Self::new(OAuthErrorCode::InvalidClient, Some("Invalid client secret"))
+            }
+            ClientAuthenticationError::ClientMismatch => Self::new(
+                OAuthErrorCode::InvalidClient,
+                Some("client_id does not match the client that issued the assertion"),
+            ),
+            err @ (ClientAuthenticationError::Assertion(_)
+            | ClientAuthenticationError::UnknownKey
+            | ClientAuthenticationError::Replay) => {
+                tracing::info!(?err, "Refused client assertion");
+                Self::new(
+                    OAuthErrorCode::InvalidClient,
+                    Some("Client authentication failed"),
+                )
+            }
+        }
+    }
+}
+
+/// Convert an OAuth error into an `HttpError` that converts back into the same OAuth error
+impl From<OAuthErrorResponse> for HttpError {
+    fn from(error: OAuthErrorResponse) -> Self {
+        let description = error.error_description.unwrap_or_default();
+
+        HttpError {
+            status_code: error.status,
+            error_code: Some(error.error.name()),
+            external_message: description.clone(),
+            internal_message: description,
+            headers: None,
+        }
+    }
+}
+
 impl From<HttpError> for OAuthErrorResponse {
     fn from(error: HttpError) -> Self {
+        match error
+            .error_code
+            .as_deref()
+            .and_then(OAuthErrorCode::from_name)
+        {
+            Some(code) => Self {
+                error: code,
+                error_description: Some(error.external_message)
+                    .filter(|message| !message.is_empty()),
+                error_uri: None,
+                status: error.status_code,
+            },
+            None => Self::from_http_error(error),
+        }
+    }
+}
+
+impl OAuthErrorResponse {
+    /// Convert an error that did not start as an OAuth error
+    fn from_http_error(error: HttpError) -> Self {
         if error.status_code.is_server_error() {
             tracing::error!(?error, "OAuth flow failed with a server error");
             Self::new(OAuthErrorCode::ServerError, None).with_status(error.status_code)
@@ -145,6 +256,28 @@ mod tests {
             json!({ "error": "expired_token" }),
             serde_json::to_value(&bare).unwrap()
         );
+    }
+
+    /// An OAuth error that passes through an `HttpError`, as the errors of request extractors do,
+    /// comes back unchanged.
+    #[test]
+    fn survives_a_round_trip_through_an_http_error() {
+        for error in [
+            OAuthErrorResponse::new(OAuthErrorCode::UnsupportedGrantType, None),
+            OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidRequest,
+                Some("Missing client credentials"),
+            ),
+            OAuthErrorResponse::new(OAuthErrorCode::InvalidClient, Some("Unknown client id"))
+                .with_status(ErrorStatusCode::UNAUTHORIZED),
+            OAuthErrorResponse::new(OAuthErrorCode::ServerError, None),
+        ] {
+            let status = error.status_code();
+            let restored = OAuthErrorResponse::from(HttpError::from(error.clone()));
+
+            assert_eq!(error, restored);
+            assert_eq!(status, restored.status_code());
+        }
     }
 
     #[test]

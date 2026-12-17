@@ -16,6 +16,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{Debug, Display},
+    str::FromStr,
     sync::Arc,
 };
 use thiserror::Error;
@@ -279,6 +280,24 @@ impl Display for OAuthProviderName {
     }
 }
 
+/// The error for a provider name that names no known provider
+#[derive(Debug, Error)]
+#[error("Unknown OAuth provider {0}")]
+pub struct UnknownOAuthProviderName(String);
+
+impl FromStr for OAuthProviderName {
+    type Err = UnknownOAuthProviderName;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "github" => Ok(OAuthProviderName::GitHub),
+            "google" => Ok(OAuthProviderName::Google),
+            "zendesk" => Ok(OAuthProviderName::Zendesk),
+            name => Err(UnknownOAuthProviderName(name.to_string())),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct OAuthProviderNameParam {
     provider: OAuthProviderName,
@@ -314,5 +333,26 @@ impl CheckOAuthClient for OAuthClient {
             redirect_uri,
             self.redirect_uris.iter().map(|r| r.redirect_uri.as_str()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OAuthProviderName;
+
+    /// Every provider name reads back as the provider that displays it, and other names are
+    /// unknown.
+    #[test]
+    fn provider_names_round_trip() {
+        for name in [
+            OAuthProviderName::GitHub,
+            OAuthProviderName::Google,
+            OAuthProviderName::Zendesk,
+        ] {
+            assert_eq!(name, name.to_string().parse().unwrap());
+        }
+
+        assert!("unknown".parse::<OAuthProviderName>().is_err());
+        assert!("GitHub".parse::<OAuthProviderName>().is_err());
     }
 }

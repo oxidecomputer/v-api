@@ -12,6 +12,16 @@ use v_model::{
 
 use crate::{VApiStorage, permissions::VAppPermission};
 
+/// A code that v-api issued for a login attempt
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginAttemptCode<'a> {
+    AuthorizationCode(&'a str),
+    DeviceCode {
+        device_code: &'a str,
+        client_id: TypedUuid<OAuthClientId>,
+    },
+}
+
 #[derive(Clone)]
 pub struct LoginContext<T> {
     storage: Arc<dyn VApiStorage<T>>,
@@ -59,16 +69,26 @@ where
         LoginAttemptStore::get(&*self.storage, id).await
     }
 
+    /// Get the active login attempt that a code was issued for
     pub async fn get_login_attempt_for_code(
         &self,
-        code: &str,
-        provider: &str,
+        code: &LoginAttemptCode<'_>,
     ) -> Result<Option<LoginAttempt>, StoreError> {
-        let filter = LoginAttemptFilter {
-            attempt_state: Some(vec![LoginAttemptState::RemoteAuthenticated]),
-            authz_code: Some(vec![code.to_string()]),
-            provider: Some(vec![provider.to_string()]),
-            ..Default::default()
+        let filter = match code {
+            LoginAttemptCode::AuthorizationCode(code) => LoginAttemptFilter {
+                attempt_state: Some(vec![LoginAttemptState::RemoteAuthenticated]),
+                authz_code: Some(vec![code.to_string()]),
+                ..Default::default()
+            },
+            LoginAttemptCode::DeviceCode {
+                device_code,
+                client_id,
+            } => LoginAttemptFilter {
+                attempt_state: Some(vec![LoginAttemptState::New]),
+                client_id: Some(vec![*client_id]),
+                device_code: Some(vec![device_code.to_string()]),
+                ..Default::default()
+            },
         };
 
         let mut attempts = LoginAttemptStore::list(
@@ -102,33 +122,6 @@ where
             LoginAttemptState::RemoteAuthenticated,
         )
         .await
-    }
-
-    /// Look up a login attempt by the v-api-issued device code and the client
-    /// id. Returns `None` if no matching attempt is found.
-    pub async fn get_login_attempt_for_device_code(
-        &self,
-        device_code: &str,
-        client_id: &TypedUuid<OAuthClientId>,
-    ) -> Result<Option<LoginAttempt>, StoreError> {
-        let filter = LoginAttemptFilter {
-            attempt_state: Some(vec![LoginAttemptState::New]),
-            client_id: Some(vec![*client_id]),
-            device_code: Some(vec![device_code.to_string()]),
-            ..Default::default()
-        };
-
-        let mut attempts = LoginAttemptStore::list(
-            &*self.storage,
-            filter,
-            &ListPagination {
-                offset: 0,
-                limit: 1,
-            },
-        )
-        .await?;
-
-        Ok(attempts.pop())
     }
 
     /// Atomically claim a device flow login attempt by transitioning it from `New`

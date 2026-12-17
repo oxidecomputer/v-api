@@ -148,8 +148,10 @@ fn metrics_endpoint_is_registered() {
 fn mcp_endpoints_are_registered() {
     let paths = registered_paths(&system::api());
 
-    assert!(
-        paths.contains("/.well-known/oauth-authorization-server"),
-        "/.well-known/oauth-authorization-server was not registered"
-    );
+    for expected in [
+        "/.well-known/oauth-authorization-server",
+        "/oauth/authorize",
+    ] {
+        assert!(paths.contains(expected), "{expected} was not registered");
+    }
 }

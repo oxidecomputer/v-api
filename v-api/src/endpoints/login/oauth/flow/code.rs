@@ -2,39 +2,45 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use chrono::{TimeDelta, Utc};
 use cookie::{Cookie, SameSite};
 use dropshot::{
-    HttpError, HttpResponseHeaders, HttpResponseOk, HttpResponseTemporaryRedirect, Path, Query,
-    RequestContext, RequestInfo, SharedExtractor, TypedBody, http_response_temporary_redirect,
+    ApiEndpointBodyContentType, ExtractorMetadata, HttpError, HttpResponseHeaders, HttpResponseOk,
+    HttpResponseTemporaryRedirect, Path, Query, RequestContext, RequestInfo, ServerContext,
+    SharedExtractor, http_response_temporary_redirect,
 };
-use dropshot_authorization_header::basic::BasicAuth;
 use http::{HeaderValue, header::SET_COOKIE};
-use newtype_uuid::{GenericUuid, TypedUuid};
+use newtype_uuid::TypedUuid;
 use oauth2::{
     AuthorizationCode, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, Scope, TokenResponse,
 };
 
 use schemars::JsonSchema;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fmt::Debug, ops::Add};
 use tap::TapFallible;
 use tracing::instrument;
-use uuid::Uuid;
+use url::Url;
 use v_model::{
     LoginAttempt, LoginAttemptId, NewLoginAttempt, OAuthClient, OAuthClientId,
     permissions::PermissionStorage, schema_ext::LoginAttemptState,
 };
 
-use super::super::{OAuthProvider, OAuthProviderNameParam};
+use super::super::{OAuthProvider, OAuthProviderName, OAuthProviderNameParam};
+use super::client_auth::{ClientAuthenticated, ClientCredentials, ClientSecret, PublicClient};
 use super::error::{OAuthErrorCode, OAuthErrorResponse};
-use super::{UpstreamTokens, requested_scope, token_response};
+use super::{
+    UpstreamTokens, requested_scope,
+    token::{AccessTokenResponse, TokenGrant},
+    token_response,
+};
+use crate::context::login::LoginAttemptCode;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
-    authn::key::{KEY_SECRET_LEN, RawKey},
     context::{ApiContext, VContext},
     endpoints::login::{
         LoginError, UserInfo,
@@ -43,10 +49,9 @@ use crate::{
     error::ApiError,
     permissions::VAppPermission,
     response::bad_request,
-    secrets::OpenApiSecretString,
     util::{
         request::RequestCookies,
-        response::{ResourceError, internal_error, to_internal_error, unauthorized},
+        response::{internal_error, to_internal_error, unauthorized},
     },
 };
 
@@ -103,17 +108,46 @@ fn login_attempt_clear_cookies(public_url: &str) -> Result<Vec<HeaderValue>, Htt
         .collect()
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
-pub struct OAuthAuthzCodeQuery {
-    pub client_id: TypedUuid<OAuthClientId>,
-    pub redirect_uri: String,
-    pub response_type: String,
-    pub state: String,
-    pub scope: Option<String>,
-    /// PKCE code challenge (RFC 7636 §4.2). Required for all authorization code flows.
-    pub code_challenge: String,
+/// The query of an authorization request (RFC 6749 §4.1.1) as it was submitted,
+/// prior to validation.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct AuthorizationQueryForm {
+    client_id: TypedUuid<OAuthClientId>,
+    redirect_uri: String,
+    /// Must be "code".
+    #[schemars(required)]
+    response_type: Option<String>,
+    #[schemars(required)]
+    state: Option<String>,
+    scope: Option<String>,
+    /// PKCE code challenge (RFC 7636 §4.2). Required for all authorization
+    /// code flows.
+    #[schemars(required)]
+    code_challenge: Option<String>,
     /// PKCE code challenge method. Must be "S256".
-    pub code_challenge_method: String,
+    #[schemars(required)]
+    code_challenge_method: Option<String>,
+}
+
+/// The query of an authorization request
+#[derive(Debug)]
+pub struct AuthorizationQuery(AuthorizationQueryForm);
+
+#[async_trait]
+impl SharedExtractor for AuthorizationQuery {
+    async fn from_request<Context: ServerContext>(
+        rqctx: &RequestContext<Context>,
+    ) -> Result<Self, HttpError> {
+        Ok(Self(
+            Query::<AuthorizationQueryForm>::from_request(rqctx)
+                .await?
+                .into_inner(),
+        ))
+    }
+
+    fn metadata(body_content_type: ApiEndpointBodyContentType) -> ExtractorMetadata {
+        Query::<AuthorizationQueryForm>::metadata(body_content_type)
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
@@ -126,7 +160,14 @@ pub struct OAuthAuthzCodeRedirectHeaders {
 /// Validate the PKCE code challenge. For S256, this must be a base64url-no-pad
 /// encoding of a SHA256 hash, which is always exactly 43 characters of [A-Za-z0-9_-]
 /// (RFC 7636 §4.2).
-fn validate_code_challenge(code_challenge: &str) -> Result<&str, OAuthErrorResponse> {
+fn validate_code_challenge(code_challenge: Option<&str>) -> Result<&str, OAuthErrorResponse> {
+    let code_challenge = code_challenge.ok_or_else(|| {
+        OAuthErrorResponse::new(
+            OAuthErrorCode::InvalidRequest,
+            Some("Missing code_challenge"),
+        )
+    })?;
+
     if !BASE64_URL_SAFE_NO_PAD
         .decode(code_challenge)
         .is_ok_and(|bytes| bytes.len() == 32)
@@ -142,9 +183,10 @@ fn validate_code_challenge(code_challenge: &str) -> Result<&str, OAuthErrorRespo
     }
 }
 
-/// Validate that the PKCE challenge method is S256. The plain method is never accepted.
-fn validate_code_challenge_method(method: &str) -> Result<&str, OAuthErrorResponse> {
-    if method == "S256" {
+/// Validate that the PKCE challenge method is S256. The plain method is never
+/// accepted.
+fn validate_code_challenge_method(method: Option<&str>) -> Result<&str, OAuthErrorResponse> {
+    if let Some(method @ "S256") = method {
         Ok(method)
     } else {
         Err(OAuthErrorResponse::new(
@@ -155,18 +197,21 @@ fn validate_code_challenge_method(method: &str) -> Result<&str, OAuthErrorRespon
 }
 
 /// Validate that response_type is "code" per RFC 6749 §4.1.1.
-fn validate_response_type(response_type: &str) -> Result<(), OAuthErrorResponse> {
-    if response_type == "code" {
-        Ok(())
-    } else {
-        Err(OAuthErrorResponse::new(
+fn validate_response_type(response_type: Option<&str>) -> Result<(), OAuthErrorResponse> {
+    match response_type {
+        Some("code") => Ok(()),
+        Some(_) => Err(OAuthErrorResponse::new(
             OAuthErrorCode::UnsupportedResponseType,
             Some("Only response_type=code is supported"),
-        ))
+        )),
+        None => Err(OAuthErrorResponse::new(
+            OAuthErrorCode::InvalidRequest,
+            Some("Missing response_type"),
+        )),
     }
 }
 
-/// An authorization request that has passed every check that does not depend on stored state
+/// A validated authorization request
 struct AuthorizationRequest {
     redirect_uri: String,
     state: String,
@@ -176,65 +221,28 @@ struct AuthorizationRequest {
 }
 
 impl AuthorizationRequest {
-    /// Checks an authorization request. Only response_type=code is supported (RFC 6749 §4.1.1),
-    /// PKCE is required with the S256 method (RFC 7636 §4.2), and the scope must parse. An absent
-    /// scope means no permissions, and the special scope "full" asks for all of them.
-    fn parse<T>(query: OAuthAuthzCodeQuery) -> Result<Self, OAuthErrorResponse>
+    /// Parse an authorization code request that uses PKCE (RFC 6749 §4.1.1, RFC 7636 §4.3)
+    fn parse<T>(query: AuthorizationQueryForm) -> Result<Self, OAuthErrorResponse>
     where
         T: VAppPermission,
     {
-        validate_response_type(&query.response_type).and_then(|()| {
+        validate_response_type(query.response_type.as_deref()).and_then(|()| {
             let code_challenge_method =
-                validate_code_challenge_method(&query.code_challenge_method)?.to_string();
-            let code_challenge = validate_code_challenge(&query.code_challenge)?.to_string();
+                validate_code_challenge_method(query.code_challenge_method.as_deref())?.to_string();
+            let code_challenge =
+                validate_code_challenge(query.code_challenge.as_deref())?.to_string();
             let scope = requested_scope::<T>(query.scope.as_deref())?;
 
             Ok(Self {
                 redirect_uri: query.redirect_uri,
-                state: query.state,
+                state: query.state.ok_or_else(|| {
+                    OAuthErrorResponse::new(OAuthErrorCode::InvalidRequest, Some("Missing state"))
+                })?,
                 scope,
                 code_challenge,
                 code_challenge_method,
             })
         })
-    }
-}
-
-// Lookup the client specified by the provided client id and verify that the redirect uri
-// is a valid for this client. If either of these fail we return an unauthorized response
-async fn get_oauth_client<T>(
-    ctx: &VContext<T>,
-    client_id: &TypedUuid<OAuthClientId>,
-    redirect_uri: &str,
-) -> Result<OAuthClient, OAuthErrorResponse>
-where
-    T: VAppPermission + PermissionStorage,
-{
-    let client = ctx
-        .oauth
-        .get_oauth_client(&ctx.builtin_registration_user(), client_id)
-        .await
-        .map_err(|err| {
-            tracing::error!(?err, "Failed to lookup OAuth client");
-
-            match err {
-                ResourceError::DoesNotExist => OAuthErrorResponse::new(
-                    OAuthErrorCode::InvalidClient,
-                    Some("Unknown client id"),
-                ),
-                // Given that the builtin caller should have access to all OAuth clients, any other
-                // error is considered an internal error
-                _ => OAuthErrorResponse::new(OAuthErrorCode::ServerError, None),
-            }
-        })?;
-
-    if client.is_redirect_uri_valid(redirect_uri) {
-        Ok(client)
-    } else {
-        Err(OAuthErrorResponse::new(
-            OAuthErrorCode::InvalidRequest,
-            Some("Invalid redirect uri"),
-        ))
     }
 }
 
@@ -268,25 +276,84 @@ where
 pub async fn authz_code_redirect_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: Path<OAuthProviderNameParam>,
-    query: Query<OAuthAuthzCodeQuery>,
+    query: AuthorizationQuery,
 ) -> Result<HttpResponseTemporaryRedirect, OAuthErrorResponse>
 where
     T: VAppPermission + PermissionStorage,
 {
-    let ctx = rqctx.v_ctx();
-    let path = path.into_inner();
-    let query = query.into_inner();
+    authz_code_redirect(rqctx.v_ctx(), &path.into_inner().provider, query).await
+}
 
-    let client = get_oauth_client(ctx, &query.client_id, &query.redirect_uri).await?;
+/// Start an authorization code login through the provider
+pub(crate) async fn authz_code_redirect<T>(
+    ctx: &VContext<T>,
+    provider: &OAuthProviderName,
+    AuthorizationQuery(query): AuthorizationQuery,
+) -> Result<HttpResponseTemporaryRedirect, OAuthErrorResponse>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let client = ctx
+        .oauth
+        .get_registered_client(
+            &ctx.builtin_registration_user(),
+            &query.client_id,
+            &query.redirect_uri,
+        )
+        .await?;
 
     tracing::debug!(?client.id, ?query.redirect_uri, "Verified client id and redirect uri");
 
+    let redirect_uri = query.redirect_uri.clone();
+    let state = query.state.clone();
+
+    match start_login(ctx, provider, &client, query).await {
+        Ok(redirect) => Ok(redirect),
+        Err(error) => error_redirect(&redirect_uri, state.as_deref(), &error),
+    }
+}
+
+/// Send an authorization error to the client through its redirect URI (RFC 6749 §4.1.2.1)
+fn error_redirect(
+    redirect_uri: &str,
+    state: Option<&str>,
+    error: &OAuthErrorResponse,
+) -> Result<HttpResponseTemporaryRedirect, OAuthErrorResponse> {
+    let mut url = Url::parse(redirect_uri).map_err(|err| {
+        tracing::error!(?err, "Registered redirect URI is not a valid URL");
+        OAuthErrorResponse::new(OAuthErrorCode::ServerError, None)
+    })?;
+
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("error", &error.error.name());
+        if let Some(description) = &error.error_description {
+            pairs.append_pair("error_description", description);
+        }
+        if let Some(state) = state {
+            pairs.append_pair("state", state);
+        }
+    }
+
+    Ok(http_response_temporary_redirect(url.to_string())?)
+}
+
+/// Start a login for the client through the provider
+async fn start_login<T>(
+    ctx: &VContext<T>,
+    provider: &OAuthProviderName,
+    client: &OAuthClient,
+    query: AuthorizationQueryForm,
+) -> Result<HttpResponseTemporaryRedirect, OAuthErrorResponse>
+where
+    T: VAppPermission + PermissionStorage,
+{
     let request = AuthorizationRequest::parse::<T>(query)?;
 
     // Find the configured provider for the requested remote backend. We should always have a valid
     // provider value, so if this fails then a 500 is returned
     let provider = ctx
-        .get_oauth_provider(&path.provider)
+        .get_oauth_provider(provider)
         .await
         .map_err(ApiError::OAuth)?;
 
@@ -615,8 +682,6 @@ pub struct OAuthAuthzCodeExchangeQuery {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OAuthAuthzCodeExchangeBody {
-    pub client_id: Option<TypedUuid<OAuthClientId>>,
-    pub client_secret: Option<OpenApiSecretString>,
     pub redirect_uri: String,
     pub grant_type: String,
     pub code: String,
@@ -652,233 +717,239 @@ pub async fn authz_code_exchange_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     query: Query<OAuthAuthzCodeExchangeQuery>,
     path: Path<OAuthProviderNameParam>,
-    body: TypedBody<OAuthAuthzCodeExchangeBody>,
+    body: ClientAuthenticated<OAuthAuthzCodeExchangeBody, CodeExchangeCredentials>,
 ) -> Result<HttpResponseHeaders<HttpResponseOk<OAuthAuthzCodeExchangeResponse>>, OAuthErrorResponse>
 where
     T: VAppPermission + PermissionStorage,
 {
-    let ctx = rqctx.v_ctx();
-    let query = query.into_inner();
-    let path = path.into_inner();
-    let body = body.into_inner();
+    let grant = AuthorizationCodeRequest::try_from(body.body)?
+        .grant(body.credentials, query.into_inner().request_idp_token);
+    let response = TokenGrant::AuthorizationCode(grant)
+        .exchange(rqctx.v_ctx(), Some(&path.into_inner().provider))
+        .await?;
 
-    let provider = ctx
-        .get_oauth_provider(&path.provider)
-        .await
-        .map_err(ApiError::OAuth)?;
-
-    // Extract basic authorization credentials from the request if they were provided.
-    let auth = <BasicAuth as SharedExtractor>::from_request(rqctx)
-        .await
-        .tap_err(|err| {
-            tracing::warn!(?err, "Failed to extract basic authentication values");
-        });
-    let basic_credentials = match auth {
-        Ok(auth) if auth.username().is_some() && auth.password().is_some() => Ok(Some((
-            TypedUuid::from_untyped_uuid(
-                Uuid::parse_str(auth.username().unwrap())
-                    .map_err(|_| bad_request("Malformed client ID presented to code exchange"))?,
-            ),
-            auth.password().unwrap().to_string(),
-        ))),
-        Ok(auth) if auth.username().is_none() && auth.password().is_none() => {
-            tracing::info!("Credentials for code exchange not defined via basic auth");
-            Ok(None)
-        }
-        Ok(_) => Err(bad_request(
-            "Malformed credentials presented to code exchange",
-        )),
-        Err(err) => {
-            tracing::info!(?err, "Failed to extract basic authentication credentials");
-            Ok(None)
-        }
-    }?;
-
-    // Extract credentials from the request body if they were provided.
-    let body_credentials = (body.client_id, body.client_secret);
-
-    // Now validate if the credentials provided by the client support one of our expected schemes.
-    // We of course deny underspecifying credentials, but we also want to disallow over specifying
-    // them. For example, if the client provides both basic auth and a client id/secret in the
-    // request body, we should reject the request.
-    tracing::debug!("Extracted credentials from request");
-    let (client_id, client_secret) = match (basic_credentials, body_credentials) {
-        (Some(_), (Some(_), _)) => Err(bad_request(
-            "Cannot provide both basic auth and client credentials",
-        )),
-        (Some(_), (_, Some(_))) => Err(bad_request(
-            "Cannot provide both basic auth and client credentials",
-        )),
-        (Some((client_id, client_secret)), (None, None)) => Ok((
-            client_id,
-            Some(OpenApiSecretString(SecretString::from(client_secret))),
-        )),
-        (None, (Some(client_id), Some(client_secret))) => Ok((client_id, Some(client_secret))),
-        (None, (Some(client_id), _)) if is_public_client(&*provider, &client_id) => {
-            Ok((client_id, None))
-        }
-        _ => Err(bad_request("Missing client credentials")),
-    }?;
-
-    tracing::debug!("Attempting code exchange");
-
-    // Authenticate the client from the submitted credentials
-    let client = authorize_code_exchange(
-        ctx,
-        &*provider,
-        &body.grant_type,
-        client_id,
-        client_secret.map(|s| s.0).as_ref(),
-        &body.redirect_uri,
-    )
-    .await?;
-
-    tracing::debug!("Authorized code exchange");
-
-    // Lookup the request assigned to this code, which must be valid and must match the client
-    // that authenticated
-    let attempt = ctx
-        .login
-        .get_login_attempt_for_code(&body.code, &provider.name().to_string())
-        .await
-        .map_err(to_internal_error)?
-        .ok_or(OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, None))
-        .and_then(|attempt| {
-            verify_login_attempt(
-                attempt,
-                &provider.name().to_string(),
-                client.id,
-                &body.redirect_uri,
-                &body.code_verifier,
-            )
-        })?;
-
-    tracing::debug!("Verified login attempt");
-
-    // Atomically claim this login attempt before doing any remote work. This transitions
-    // the attempt from RemoteAuthenticated -> Complete in a single conditional UPDATE,
-    // ensuring that a concurrent request using the same authorization code will fail.
-    // Per RFC 6749 §4.1.2, authorization codes MUST be single-use.
-    let attempt_id = attempt.id;
-    let attempt = ctx
-        .login
-        .claim_login_attempt(attempt)
-        .await
-        .map_err(|err| {
-            tracing::warn!(
-                ?err,
-                ?attempt_id,
-                "Failed to claim login attempt (may have been consumed by a concurrent request)"
-            );
-            OAuthErrorResponse::new(
-                OAuthErrorCode::InvalidGrant,
-                Some("Authorization code has already been used"),
-            )
-        })?;
-
-    tracing::debug!("Claimed login attempt");
-
-    // Now that the attempt has been claimed, use it to fetch user information from the
-    // remote provider. If this fails, the attempt is already consumed and the user must
-    // re-authenticate. The upstream tokens are always preserved here so that
-    // revocation can be deferred until after the permission check.
-    let (info, upstream) = fetch_user_info(ctx.public_url(), &*provider, &attempt).await?;
-
-    tracing::debug!("Retrieved user information from remote provider");
-
-    Ok(token_response(
-        super::complete_exchange(
-            ctx,
-            info,
-            &*provider,
-            &attempt,
-            query.request_idp_token,
-            upstream,
-        )
-        .await?,
-    ))
+    Ok(token_response(HttpResponseOk(response.into())))
 }
 
-/// The client a code exchange authenticates as.
-///
-/// The exchange must ask for the authorization code grant (RFC 6749 §4.1.3). A client secret that
-/// was provided must be valid. One may only be omitted by the public client the provider's PKCE
-/// flow is configured with.
-async fn authorize_code_exchange<T>(
-    ctx: &VContext<T>,
-    provider: &dyn OAuthProvider,
-    grant_type: &str,
-    client_id: TypedUuid<OAuthClientId>,
-    client_secret: Option<&SecretString>,
-    redirect_uri: &str,
-) -> Result<OAuthClient, OAuthErrorResponse>
-where
-    T: VAppPermission + PermissionStorage,
-{
-    let client = get_oauth_client(ctx, &client_id, redirect_uri).await?;
-
-    if grant_type != "authorization_code" {
-        Err(OAuthErrorResponse::new(
-            OAuthErrorCode::UnsupportedGrantType,
-            None,
-        ))
-    } else if let Some(client_secret) = client_secret {
-        let client_secret = RawKey::decode::<KEY_SECRET_LEN>(client_secret.expose_secret())
-            .map_err(|err| {
-                tracing::warn!(?err, "Failed to parse OAuth client secret");
-
-                OAuthErrorResponse::new(
-                    OAuthErrorCode::InvalidRequest,
-                    Some("Malformed client secret"),
-                )
-            })?;
-
-        tracing::debug!("Constructed client secret");
-
-        if !client.is_secret_valid(&client_secret, ctx) {
-            Err(OAuthErrorResponse::new(
-                OAuthErrorCode::InvalidClient,
-                Some("Invalid client secret"),
-            ))
-        } else {
-            tracing::debug!("Verified client secret validity");
-
-            Ok(client)
+impl From<AccessTokenResponse> for OAuthAuthzCodeExchangeResponse {
+    fn from(response: AccessTokenResponse) -> Self {
+        Self {
+            access_token: response.access_token,
+            token_type: response.token_type,
+            expires_in: response.expires_in,
+            scope: response.scope,
+            idp_token: response.idp_token,
+            idp_refresh_token: response.idp_refresh_token,
         }
-    } else if is_public_client(provider, &client.id) {
-        Ok(client)
-    } else {
-        Err(OAuthErrorResponse::new(
-            OAuthErrorCode::InvalidRequest,
-            Some("Client secret required"),
-        ))
     }
 }
 
-/// Verify that this client is the client that has been named as the PKCE client for the given
-/// provider.
+/// An authorization code token request (RFC 6749 §4.1.3) without its grant type or client
+/// credentials
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AuthorizationCodeRequest {
+    pub redirect_uri: String,
+    pub code: String,
+    /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization code exchanges.
+    pub code_verifier: String,
+}
+
+impl TryFrom<OAuthAuthzCodeExchangeBody> for AuthorizationCodeRequest {
+    type Error = OAuthErrorResponse;
+
+    /// Convert a provider code exchange request into an authorization code request
+    fn try_from(body: OAuthAuthzCodeExchangeBody) -> Result<Self, Self::Error> {
+        if body.grant_type == "authorization_code" {
+            Ok(Self {
+                redirect_uri: body.redirect_uri,
+                code: body.code,
+                code_verifier: body.code_verifier,
+            })
+        } else {
+            Err(OAuthErrorResponse::new(
+                OAuthErrorCode::UnsupportedGrantType,
+                None,
+            ))
+        }
+    }
+}
+
+impl AuthorizationCodeRequest {
+    /// Get the grant of the request for the client that sent it
+    pub(crate) fn grant(
+        self,
+        client: CodeExchangeCredentials,
+        request_idp_token: bool,
+    ) -> AuthorizationCodeGrant {
+        AuthorizationCodeGrant {
+            request: self,
+            client,
+            request_idp_token,
+        }
+    }
+}
+
+/// An authorization code grant along with the credentials of the client that presents it
+pub struct AuthorizationCodeGrant {
+    request: AuthorizationCodeRequest,
+    client: CodeExchangeCredentials,
+    request_idp_token: bool,
+}
+
+impl AuthorizationCodeGrant {
+    /// Get the code that identifies the login attempt of this grant
+    pub(crate) fn login_attempt_code(&self) -> LoginAttemptCode<'_> {
+        LoginAttemptCode::AuthorizationCode(&self.request.code)
+    }
+
+    /// Exchange the login attempt of this grant for an access token through the provider
+    pub(crate) async fn exchange<T>(
+        self,
+        ctx: &VContext<T>,
+        provider: &dyn OAuthProvider,
+        attempt: LoginAttempt,
+    ) -> Result<AccessTokenResponse, OAuthErrorResponse>
+    where
+        T: VAppPermission + PermissionStorage,
+    {
+        let client = self
+            .client
+            .authenticate(ctx, provider, &self.request.redirect_uri)
+            .await?;
+
+        tracing::debug!("Authenticated client for code exchange");
+
+        let attempt = verify_login_attempt(
+            attempt,
+            client.id,
+            &self.request.redirect_uri,
+            &self.request.code_verifier,
+        )?;
+
+        tracing::debug!("Verified login attempt");
+
+        // Atomically claim this login attempt before doing any remote work. This transitions
+        // the attempt from RemoteAuthenticated -> Complete in a single conditional UPDATE,
+        // ensuring that a concurrent request using the same authorization code will fail.
+        // Per RFC 6749 §4.1.2, authorization codes MUST be single-use.
+        let attempt_id = attempt.id;
+        let attempt = ctx
+            .login
+            .claim_login_attempt(attempt)
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    ?err,
+                    ?attempt_id,
+                    "Failed to claim login attempt (may have been consumed by a concurrent request)"
+                );
+                OAuthErrorResponse::new(
+                    OAuthErrorCode::InvalidGrant,
+                    Some("Authorization code has already been used"),
+                )
+            })?;
+
+        tracing::debug!("Claimed login attempt");
+
+        // Now that the attempt has been claimed, use it to fetch user information from the
+        // remote provider. If this fails, the attempt is already consumed and the user must
+        // re-authenticate. The upstream tokens are always preserved here so that
+        // revocation can be deferred until after the permission check.
+        let (info, upstream) = fetch_user_info(ctx.public_url(), provider, &attempt).await?;
+
+        tracing::debug!("Retrieved user information from remote provider");
+
+        Ok(super::complete_exchange(
+            ctx,
+            info,
+            provider,
+            &attempt,
+            self.request_idp_token,
+            upstream,
+        )
+        .await?)
+    }
+}
+
+/// The credentials that the client of an authorization code exchange authenticates with
+pub enum CodeExchangeCredentials {
+    Secret(ClientSecret),
+    Public(PublicClient),
+}
+
+impl TryFrom<Option<ClientCredentials>> for CodeExchangeCredentials {
+    type Error = OAuthErrorResponse;
+
+    fn try_from(credentials: Option<ClientCredentials>) -> Result<Self, Self::Error> {
+        match credentials {
+            Some(ClientCredentials::Secret(secret)) => Ok(Self::Secret(secret)),
+            Some(ClientCredentials::Public(client)) => Ok(Self::Public(client)),
+            Some(ClientCredentials::Assertion(_)) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Client assertions are not accepted for authorization code exchanges"),
+            )),
+            None => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Missing client credentials"),
+            )),
+        }
+    }
+}
+
+impl CodeExchangeCredentials {
+    /// Authenticate the client of an authorization code exchange for the redirect URI
+    async fn authenticate<T>(
+        self,
+        ctx: &VContext<T>,
+        provider: &dyn OAuthProvider,
+        redirect_uri: &str,
+    ) -> Result<OAuthClient, OAuthErrorResponse>
+    where
+        T: VAppPermission + PermissionStorage,
+    {
+        match self {
+            Self::Secret(secret) => ctx
+                .oauth
+                .authenticate_client_secret(
+                    &ctx.builtin_registration_user(),
+                    &secret.client_id(),
+                    secret.secret(),
+                    redirect_uri,
+                    ctx,
+                )
+                .await
+                .map_err(|error| OAuthErrorResponse::from(error).for_secret_from(secret.source())),
+            Self::Public(client) if is_public_client(provider, &client.client_id()) => Ok(ctx
+                .oauth
+                .get_registered_client(
+                    &ctx.builtin_registration_user(),
+                    &client.client_id(),
+                    redirect_uri,
+                )
+                .await?),
+            Self::Public(_) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Client secret required"),
+            )),
+        }
+    }
+}
+
+/// Check if the client is the public client of the provider's PKCE flow
 fn is_public_client(provider: &dyn OAuthProvider, client_id: &TypedUuid<OAuthClientId>) -> bool {
     provider
         .authz_code_pkce_flow_info()
         .is_some_and(|info| &info.client_id == client_id)
 }
 
-/// The login attempt a code was issued for, provided the exchange matches it. The provider, the
-/// client, and the redirect URI must all match, the attempt must be awaiting exchange and not
-/// expired, and the PKCE verifier must match the challenge the client sent at authorization.
+/// Verify that the client may exchange the login attempt with the redirect URI and PKCE verifier
 fn verify_login_attempt(
     attempt: LoginAttempt,
-    provider: &str,
     client_id: TypedUuid<OAuthClientId>,
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<LoginAttempt, OAuthErrorResponse> {
-    if attempt.provider != provider {
-        Err(OAuthErrorResponse::new(
-            OAuthErrorCode::InvalidGrant,
-            Some("Provider mismatch"),
-        ))
-    } else if attempt.client_id != client_id {
+    if attempt.client_id != client_id {
         Err(OAuthErrorResponse::new(
             OAuthErrorCode::InvalidGrant,
             Some("Invalid client id"),
@@ -993,7 +1064,7 @@ mod tests {
     };
 
     use chrono::{TimeDelta, Utc};
-    use dropshot::{HttpResponse, RequestInfo};
+    use dropshot::{HttpResponse, HttpResponseError, RequestInfo};
     use http::{
         HeaderValue, StatusCode,
         header::{COOKIE, LOCATION, SET_COOKIE},
@@ -1002,11 +1073,11 @@ mod tests {
     use mockall::predicate::eq;
     use newtype_uuid::TypedUuid;
     use oauth2::PkceCodeChallenge;
-    use secrecy::{SecretBox, SecretString};
+    use secrecy::SecretBox;
     use uuid::Uuid;
     use v_model::{
         AccessToken, ApiUser, ApiUserInfo, ApiUserProvider, LoginAttempt, NewApiUser,
-        NewApiUserProvider, OAuthClient, OAuthClientId, OAuthClientRedirectUri, OAuthClientSecret,
+        NewApiUserProvider, OAuthClient, OAuthClientRedirectUri,
         schema_ext::LoginAttemptState,
         storage::{
             MockAccessGroupStore, MockAccessTokenStore, MockApiUserProviderStore, MockApiUserStore,
@@ -1015,10 +1086,7 @@ mod tests {
     };
 
     use crate::{
-        authn::{
-            jwt::{Jwt, UserClaims},
-            key::{KEY_SECRET_LEN, RawKey},
-        },
+        authn::jwt::{Jwt, UserClaims},
         context::{
             VContext,
             test_mocks::{MockStorage, mock_context},
@@ -1026,7 +1094,7 @@ mod tests {
         endpoints::login::{
             ExternalUserId, UserInfo,
             oauth::{
-                OAuthProvider, OAuthProviderName,
+                OAuthProviderName,
                 flow::{
                     code::{
                         LOGIN_ATTEMPT_COOKIE, OAuthAuthzCodeReturnQuery, OAuthErrorCode,
@@ -1040,8 +1108,16 @@ mod tests {
         permissions::VPermission,
     };
 
+    use super::super::client_auth::{
+        ClientAssertion, ClientSecret, PublicClient, SecretSource, tests::mock_client,
+    };
     use super::super::{UpstreamTokens, complete_exchange};
-    use super::{authorize_code_exchange, get_oauth_client, oauth_redirect_response};
+    use super::{
+        AuthorizationCodeRequest, ClientCredentials, CodeExchangeCredentials,
+        OAuthAuthzCodeExchangeBody, authz_code_redirect, oauth_redirect_response,
+    };
+    use crate::endpoints::login::oauth::OAuthProvider;
+    use v_model::OAuthClientId;
 
     /// A minimal no-op `OAuthProvider` for unit tests that need to pass a
     /// provider reference to `complete_exchange` without performing any real
@@ -1137,84 +1213,6 @@ mod tests {
                 }))
             });
         Arc::new(store)
-    }
-
-    async fn mock_client() -> (VContext<VPermission>, OAuthClient, SecretString) {
-        let ctx = mock_context(Arc::new(MockStorage::new())).await;
-        let client_id = TypedUuid::new_v4();
-        let key = RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4())
-            .sign(ctx.signer())
-            .await
-            .unwrap();
-        let secret_signature = key.signature().to_string();
-        let client_secret = key.key();
-        let redirect_uri = "https://example.com/callback";
-
-        (
-            ctx,
-            OAuthClient {
-                id: client_id,
-                keys: vec![],
-                secrets: vec![OAuthClientSecret {
-                    id: TypedUuid::new_v4(),
-                    oauth_client_id: client_id,
-                    secret_signature,
-                    created_at: Utc::now(),
-                    deleted_at: None,
-                }],
-                redirect_uris: vec![OAuthClientRedirectUri {
-                    id: TypedUuid::new_v4(),
-                    oauth_client_id: client_id,
-                    redirect_uri: redirect_uri.to_string(),
-                    created_at: Utc::now(),
-                    deleted_at: None,
-                }],
-                created_at: Utc::now(),
-                deleted_at: None,
-            },
-            client_secret,
-        )
-    }
-
-    #[tokio::test]
-    async fn test_oauth_client_lookup_checks_redirect_uri() {
-        let client_id = TypedUuid::new_v4();
-        let client = OAuthClient {
-            id: client_id,
-            keys: vec![],
-            secrets: vec![],
-            redirect_uris: vec![OAuthClientRedirectUri {
-                id: TypedUuid::new_v4(),
-                oauth_client_id: client_id,
-                redirect_uri: "https://test.oxeng.dev/callback".to_string(),
-                created_at: Utc::now(),
-                deleted_at: None,
-            }],
-            created_at: Utc::now(),
-            deleted_at: None,
-        };
-
-        let mut client_store = MockOAuthClientStore::new();
-        client_store
-            .expect_get()
-            .with(eq(client_id), eq(false))
-            .returning(move |_, _| Ok(Some(client.clone())));
-
-        let mut storage = MockStorage::new();
-        storage.oauth_client_store = Some(Arc::new(client_store));
-        let ctx = mock_context(Arc::new(storage)).await;
-
-        let failure = get_oauth_client(&ctx, &client_id, "https://not-test.oxeng.dev/callback")
-            .await
-            .unwrap_err();
-        assert_eq!(OAuthErrorCode::InvalidRequest, failure.error);
-        assert_eq!(
-            Some("Invalid redirect uri".to_string()),
-            failure.error_description
-        );
-
-        let success = get_oauth_client(&ctx, &client_id, "https://test.oxeng.dev/callback").await;
-        assert_eq!(client_id, success.unwrap().id);
     }
 
     #[tokio::test]
@@ -1625,288 +1623,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_exchange_checks_client_id_and_redirect() {
-        let (mut ctx, client, client_secret) = mock_client().await;
-        let client_id = client.id;
-        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
-        let wrong_client_id = TypedUuid::new_v4();
-
-        let mut client_store = MockOAuthClientStore::new();
-        client_store
-            .expect_get()
-            .with(eq(wrong_client_id), eq(false))
-            .returning(move |_, _| Ok(None));
-        client_store
-            .expect_get()
-            .with(eq(client_id), eq(false))
-            .returning(move |_, _| Ok(Some(client.clone())));
-
-        let mut storage = MockStorage::new();
-        storage.oauth_client_store = Some(Arc::new(client_store));
-
-        ctx.set_storage(Arc::new(storage));
-        let provider = ctx
-            .get_oauth_provider(&OAuthProviderName::Google)
-            .await
-            .unwrap();
-
-        // 1. Verify exchange fails when passing an incorrect client id
-        assert_eq!(
-            Some("Unknown client id".to_string()),
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                wrong_client_id,
-                Some(&client_secret),
-                &redirect_uri,
-            )
-            .await
-            .unwrap_err()
-            .error_description
-        );
-
-        // 2. Verify exchange fails when passing an incorrect redirect uri
-        assert_eq!(
-            Some("Invalid redirect uri".to_string()),
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                client_id,
-                Some(&client_secret),
-                "wrong-callback-destination",
-            )
-            .await
-            .unwrap_err()
-            .error_description
-        );
-
-        // 3. Verify a successful exchange with a client secret
-        assert_eq!(
-            client_id,
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                client_id,
-                Some(&client_secret),
-                &redirect_uri,
-            )
-            .await
-            .unwrap()
-            .id
-        );
-    }
-
-    /// Only the public client a provider's PKCE flow is configured with may exchange a code
-    /// without a secret. A confidential client on the same provider still needs its secret.
-    #[tokio::test]
-    async fn test_exchange_requires_secret_except_for_the_public_client() {
-        let (mut ctx, client, _) = mock_client().await;
-        let client_id = client.id;
-        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
-
-        let provider = ctx
-            .get_oauth_provider(&OAuthProviderName::Google)
-            .await
-            .unwrap();
-
-        // The provider factory picks a fresh proxy client id each time it runs, so this instance
-        // is kept for both reading the id and performing the exchanges
-        let pkce_provider = ctx
-            .get_oauth_provider(&OAuthProviderName::Zendesk)
-            .await
-            .unwrap();
-        let public_client_id = pkce_provider.authz_code_pkce_flow_info().unwrap().client_id;
-        let public_client = OAuthClient {
-            id: public_client_id,
-            ..client.clone()
-        };
-
-        let mut client_store = MockOAuthClientStore::new();
-        client_store
-            .expect_get()
-            .with(eq(client_id), eq(false))
-            .returning(move |_, _| Ok(Some(client.clone())));
-        client_store
-            .expect_get()
-            .with(eq(public_client_id), eq(false))
-            .returning(move |_, _| Ok(Some(public_client.clone())));
-
-        let mut storage = MockStorage::new();
-        storage.oauth_client_store = Some(Arc::new(client_store));
-        ctx.set_storage(Arc::new(storage));
-
-        async fn exchange_without_secret(
-            ctx: &VContext<VPermission>,
-            provider: &dyn OAuthProvider,
-            client_id: TypedUuid<OAuthClientId>,
-            redirect_uri: &str,
-        ) -> Result<OAuthClient, OAuthErrorResponse> {
-            authorize_code_exchange(
-                ctx,
-                provider,
-                "authorization_code",
-                client_id,
-                None,
-                redirect_uri,
-            )
-            .await
-        }
-
-        // 1. A provider without a public client always requires a secret
-        assert_eq!(
-            Some("Client secret required".to_string()),
-            exchange_without_secret(&ctx, &*provider, client_id, &redirect_uri)
-                .await
-                .unwrap_err()
-                .error_description
-        );
-
-        // 2. A confidential client on a provider that has a public client still requires its
-        // secret. Only the configured public client is exempt.
-        assert_eq!(
-            Some("Client secret required".to_string()),
-            exchange_without_secret(&ctx, &*pkce_provider, client_id, &redirect_uri)
-                .await
-                .unwrap_err()
-                .error_description
-        );
-
-        // 3. The configured public client may omit its secret
-        assert_eq!(
-            public_client_id,
-            exchange_without_secret(&ctx, &*pkce_provider, public_client_id, &redirect_uri)
-                .await
-                .unwrap()
-                .id
-        );
-    }
-
-    #[tokio::test]
-    async fn test_exchange_checks_grant_type() {
-        let (mut ctx, client, client_secret) = mock_client().await;
-        let client_id = client.id;
-        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
-
-        let mut client_store = MockOAuthClientStore::new();
-        client_store
-            .expect_get()
-            .with(eq(client_id), eq(false))
-            .returning(move |_, _| Ok(Some(client.clone())));
-
-        let mut storage = MockStorage::new();
-        storage.oauth_client_store = Some(Arc::new(client_store));
-
-        ctx.set_storage(Arc::new(storage));
-        let provider = ctx
-            .get_oauth_provider(&OAuthProviderName::Google)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            OAuthErrorCode::UnsupportedGrantType,
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "not_authorization_code",
-                client_id,
-                Some(&client_secret),
-                &redirect_uri
-            )
-            .await
-            .unwrap_err()
-            .error
-        );
-
-        assert_eq!(
-            client_id,
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                client_id,
-                Some(&client_secret),
-                &redirect_uri
-            )
-            .await
-            .unwrap()
-            .id
-        );
-    }
-
-    #[tokio::test]
-    async fn test_exchange_checks_for_valid_secret() {
-        let (mut ctx, client, client_secret) = mock_client().await;
-        let client_id = client.id;
-        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
-
-        let mut client_store = MockOAuthClientStore::new();
-        client_store
-            .expect_get()
-            .with(eq(client_id), eq(false))
-            .returning(move |_, _| Ok(Some(client.clone())));
-
-        let mut storage = MockStorage::new();
-        storage.oauth_client_store = Some(Arc::new(client_store));
-
-        ctx.set_storage(Arc::new(storage));
-        let provider = ctx
-            .get_oauth_provider(&OAuthProviderName::Google)
-            .await
-            .unwrap();
-
-        let invalid_secret =
-            hex::encode(RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4()).expose_secret());
-
-        assert_eq!(
-            OAuthErrorCode::InvalidRequest,
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                client_id,
-                Some(&"too-short".to_string().into()),
-                &redirect_uri
-            )
-            .await
-            .unwrap_err()
-            .error
-        );
-
-        assert_eq!(
-            OAuthErrorCode::InvalidClient,
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                client_id,
-                Some(&invalid_secret.into()),
-                &redirect_uri
-            )
-            .await
-            .unwrap_err()
-            .error
-        );
-
-        assert_eq!(
-            client_id,
-            authorize_code_exchange(
-                &ctx,
-                &*provider,
-                "authorization_code",
-                client_id,
-                Some(&client_secret),
-                &redirect_uri
-            )
-            .await
-            .unwrap()
-            .id
-        );
-    }
-
-    #[tokio::test]
     async fn test_login_attempt_verification() {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let attempt = LoginAttempt {
@@ -1941,7 +1657,6 @@ mod tests {
             OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Invalid client id")),
             verify_login_attempt(
                 bad_client_id.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -1958,7 +1673,6 @@ mod tests {
             OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Invalid redirect uri")),
             verify_login_attempt(
                 bad_redirect_uri.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -1978,7 +1692,6 @@ mod tests {
             ),
             verify_login_attempt(
                 unconfirmed_state.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -1998,7 +1711,6 @@ mod tests {
             ),
             verify_login_attempt(
                 already_used_state.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -2018,7 +1730,6 @@ mod tests {
             ),
             verify_login_attempt(
                 failed_state.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -2035,7 +1746,6 @@ mod tests {
             OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Grant has expired")),
             verify_login_attempt(
                 expired.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -2058,7 +1768,6 @@ mod tests {
             ),
             verify_login_attempt(
                 missing_challenge.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -2075,7 +1784,6 @@ mod tests {
             OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Invalid pkce verifier")),
             verify_login_attempt(
                 invalid_pkce.clone(),
-                &attempt.provider,
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -2087,63 +1795,6 @@ mod tests {
             attempt.id,
             verify_login_attempt(
                 attempt.clone(),
-                &attempt.provider,
-                attempt.client_id,
-                attempt.redirect_uri.as_deref().unwrap(),
-                verifier.secret().as_str(),
-            )
-            .unwrap()
-            .id
-        );
-    }
-
-    #[tokio::test]
-    async fn test_provider_mismatch_is_rejected() {
-        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-
-        // Login attempt was created via Google
-        let attempt = LoginAttempt {
-            id: TypedUuid::new_v4(),
-            attempt_state: LoginAttemptState::RemoteAuthenticated,
-            client_id: TypedUuid::new_v4(),
-            redirect_uri: Some("https://test.oxeng.dev/callback".to_string()),
-            state: Some("ox_state".to_string()),
-            pkce_challenge: Some(challenge.as_str().to_string()),
-            pkce_challenge_method: Some("S256".to_string()),
-            authz_code: None,
-            expires_at: Some(Utc::now().add(TimeDelta::try_seconds(60).unwrap())),
-            error: None,
-            provider: "google".to_string(),
-            provider_pkce_verifier: Some("v_verifier".to_string()),
-            provider_authz_code: None,
-            provider_error: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            scope: String::new(),
-            grant_type: "authorization_code".to_string(),
-            device_code: None,
-            provider_device_code: None,
-        };
-
-        // Exchanging against a different provider must fail
-        assert_eq!(
-            OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Provider mismatch")),
-            verify_login_attempt(
-                attempt.clone(),
-                "github",
-                attempt.client_id,
-                attempt.redirect_uri.as_deref().unwrap(),
-                verifier.secret().as_str(),
-            )
-            .unwrap_err()
-        );
-
-        // Exchanging against the correct provider must succeed
-        assert_eq!(
-            attempt.id,
-            verify_login_attempt(
-                attempt.clone(),
-                "google",
                 attempt.client_id,
                 attempt.redirect_uri.as_deref().unwrap(),
                 verifier.secret().as_str(),
@@ -2280,33 +1931,33 @@ mod tests {
 
     #[test]
     fn test_valid_response_type_is_accepted() {
-        assert!(super::validate_response_type("code").is_ok());
+        assert!(super::validate_response_type(Some("code")).is_ok());
     }
 
     #[test]
     fn test_invalid_response_type_is_rejected() {
-        let err = super::validate_response_type("token").unwrap_err();
+        let err = super::validate_response_type(Some("token")).unwrap_err();
         assert_eq!(err.error, OAuthErrorCode::UnsupportedResponseType);
     }
 
     #[test]
     fn test_empty_response_type_is_rejected() {
-        assert!(super::validate_response_type("").is_err());
+        assert!(super::validate_response_type(Some("")).is_err());
     }
 
     #[test]
     fn test_response_type_rejects_similar_values() {
-        assert!(super::validate_response_type("Code").is_err());
-        assert!(super::validate_response_type("CODE").is_err());
-        assert!(super::validate_response_type("code ").is_err());
-        assert!(super::validate_response_type("token").is_err());
-        assert!(super::validate_response_type("code token").is_err());
+        assert!(super::validate_response_type(Some("Code")).is_err());
+        assert!(super::validate_response_type(Some("CODE")).is_err());
+        assert!(super::validate_response_type(Some("code ")).is_err());
+        assert!(super::validate_response_type(Some("token")).is_err());
+        assert!(super::validate_response_type(Some("code token")).is_err());
     }
 
     #[test]
     fn test_code_challenge_rejects_invalid_base64() {
         // Contains characters not valid in base64url (e.g. `!` and `@`)
-        let err = super::validate_code_challenge("not!valid@base64").unwrap_err();
+        let err = super::validate_code_challenge(Some("not!valid@base64")).unwrap_err();
         assert_eq!(err.error, OAuthErrorCode::InvalidRequest);
     }
 
@@ -2315,7 +1966,7 @@ mod tests {
         use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
         // Valid base64url but decodes to 16 bytes instead of the required 32
         let short = BASE64_URL_SAFE_NO_PAD.encode([0u8; 16]);
-        let err = super::validate_code_challenge(&short).unwrap_err();
+        let err = super::validate_code_challenge(Some(&short)).unwrap_err();
         assert_eq!(err.error, OAuthErrorCode::InvalidRequest);
     }
 
@@ -2323,7 +1974,7 @@ mod tests {
     fn test_code_challenge_accepts_valid_input() {
         use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
         let short = BASE64_URL_SAFE_NO_PAD.encode([0u8; 32]);
-        assert!(super::validate_code_challenge(&short).is_ok());
+        assert!(super::validate_code_challenge(Some(&short)).is_ok());
     }
 
     /// Create a mock context and ApiUserInfo for `should_provide_idp_token` tests.
@@ -2524,8 +2175,7 @@ mod tests {
             mock_upstream_tokens(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.idp_token,
@@ -2554,8 +2204,7 @@ mod tests {
             mock_upstream_tokens(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.idp_refresh_token,
@@ -2583,8 +2232,7 @@ mod tests {
 
         let response = complete_exchange(&ctx, info, &provider, &attempt, true, upstream)
             .await
-            .unwrap()
-            .0;
+            .unwrap();
 
         assert_eq!(
             response.idp_token,
@@ -2616,8 +2264,7 @@ mod tests {
             mock_upstream_tokens(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.idp_token, None,
@@ -2745,8 +2392,7 @@ mod tests {
             UpstreamTokens::default(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         // Serialize the response to JSON and check for a "scope" field.
         // Per RFC 6749 §5.1, the authorization server SHOULD include the scope
@@ -2782,8 +2428,7 @@ mod tests {
             mock_upstream_tokens(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.idp_token, None,
@@ -2897,84 +2542,6 @@ mod tests {
         );
     }
 
-    /// The authorization code lookup should filter by provider so that a code
-    /// issued for one provider (e.g. Google) is not returned when exchanging
-    /// against a different provider (e.g. GitHub). This is a defense-in-depth
-    /// measure — codes should be scoped to their issuing provider at the query
-    /// level rather than relying solely on post-lookup validation.
-    #[tokio::test]
-    async fn test_code_lookup_filters_by_provider() {
-        // Create a login attempt that was authenticated via Google
-        let google_attempt = LoginAttempt {
-            id: TypedUuid::new_v4(),
-            attempt_state: LoginAttemptState::RemoteAuthenticated,
-            client_id: TypedUuid::new_v4(),
-            redirect_uri: Some("https://test.oxeng.dev/callback".to_string()),
-            state: Some("test-state".to_string()),
-            pkce_challenge: Some("test-challenge".to_string()),
-            pkce_challenge_method: Some("S256".to_string()),
-            authz_code: Some("authz-code-for-google".to_string()),
-            expires_at: None,
-            error: None,
-            provider: "google".to_string(),
-            provider_pkce_verifier: None,
-            provider_authz_code: Some("remote-code".to_string()),
-            provider_error: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            scope: "user:info:r".to_string(),
-            grant_type: "authorization_code".to_string(),
-            device_code: None,
-            provider_device_code: None,
-        };
-
-        // The mock store simulates a real database: it only returns the
-        // attempt when the filter's provider field matches.
-        let returned_attempt = google_attempt.clone();
-        let mut attempt_store = MockLoginAttemptStore::new();
-        attempt_store.expect_list().returning(move |filter, _| {
-            let dominated = &returned_attempt;
-            if let Some(providers) = &filter.provider {
-                if providers.iter().any(|p| p == &dominated.provider) {
-                    Ok(vec![dominated.clone()])
-                } else {
-                    Ok(vec![])
-                }
-            } else {
-                Ok(vec![dominated.clone()])
-            }
-        });
-
-        let mut storage = MockStorage::new();
-        storage.login_attempt_store = Some(Arc::new(attempt_store));
-        let ctx = mock_context(Arc::new(storage)).await;
-
-        // Looking up the code for the correct provider should succeed.
-        let google_result = ctx
-            .login
-            .get_login_attempt_for_code("authz-code-for-google", "google")
-            .await
-            .unwrap();
-        assert!(
-            google_result.is_some(),
-            "Code lookup for the issuing provider must return the attempt"
-        );
-
-        // Looking up the same code but for a different provider should return
-        // None, because the provider filter now scopes the query.
-        let github_result = ctx
-            .login
-            .get_login_attempt_for_code("authz-code-for-google", "github")
-            .await
-            .unwrap();
-        assert!(
-            github_result.is_none(),
-            "Code lookup must not return an attempt for a different provider. \
-             Expected None, but got {:?}.",
-            github_result.as_ref().map(|a| &a.provider),
-        );
-    }
-
     /// When a login attempt has no scope (`None`), the minted JWT must have
     /// `scp: ""` (empty string) which the caller-resolution layer interprets as
     /// `BasePermissions::Restricted` with an empty permission set (no permissions).
@@ -3003,8 +2570,7 @@ mod tests {
             UpstreamTokens::default(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.scope, "",
@@ -3050,8 +2616,7 @@ mod tests {
             UpstreamTokens::default(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.scope, "full",
@@ -3097,8 +2662,7 @@ mod tests {
             UpstreamTokens::default(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
 
         assert_eq!(
             response.scope, "user:info:r",
@@ -3114,5 +2678,287 @@ mod tests {
             vec!["user:info:r".to_string()],
             "JWT scp claim must contain the requested scope when one was provided",
         );
+    }
+
+    /// A provider's code exchange endpoint only accepts the authorization code grant.
+    #[test]
+    fn test_exchange_checks_grant_type() {
+        let body = |grant_type: &str| OAuthAuthzCodeExchangeBody {
+            redirect_uri: "https://client/callback".to_string(),
+            grant_type: grant_type.to_string(),
+            code: "code".to_string(),
+            code_verifier: "verifier".to_string(),
+        };
+
+        assert_eq!(
+            OAuthErrorCode::UnsupportedGrantType,
+            AuthorizationCodeRequest::try_from(body("not_authorization_code"))
+                .unwrap_err()
+                .error
+        );
+        assert_eq!(
+            "code",
+            AuthorizationCodeRequest::try_from(body("authorization_code"))
+                .unwrap()
+                .code
+        );
+    }
+    /// Only the public client a provider's PKCE flow is configured with may exchange a code
+    /// without a secret. A confidential client on the same provider still needs its secret.
+    #[tokio::test]
+    async fn test_exchange_requires_secret_except_for_the_public_client() {
+        let (mut ctx, client, _) = mock_client().await;
+        let client_id = client.id;
+        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
+
+        let provider = ctx
+            .get_oauth_provider(&OAuthProviderName::Google)
+            .await
+            .unwrap();
+
+        // The provider factory picks a fresh proxy client id each time it runs, so this instance
+        // is kept for both reading the id and performing the exchanges
+        let pkce_provider = ctx
+            .get_oauth_provider(&OAuthProviderName::Zendesk)
+            .await
+            .unwrap();
+        let public_client_id = pkce_provider.authz_code_pkce_flow_info().unwrap().client_id;
+        let public_client = OAuthClient {
+            id: public_client_id,
+            ..client.clone()
+        };
+
+        let mut client_store = MockOAuthClientStore::new();
+        client_store
+            .expect_get()
+            .with(eq(client_id), eq(false))
+            .returning(move |_, _| Ok(Some(client.clone())));
+        client_store
+            .expect_get()
+            .with(eq(public_client_id), eq(false))
+            .returning(move |_, _| Ok(Some(public_client.clone())));
+
+        let mut storage = MockStorage::new();
+        storage.oauth_client_store = Some(Arc::new(client_store));
+        ctx.set_storage(Arc::new(storage));
+
+        async fn exchange_without_secret(
+            ctx: &VContext<VPermission>,
+            provider: &dyn OAuthProvider,
+            client_id: TypedUuid<OAuthClientId>,
+            redirect_uri: &str,
+        ) -> Result<OAuthClient, OAuthErrorResponse> {
+            CodeExchangeCredentials::Public(PublicClient::new(client_id))
+                .authenticate(ctx, provider, redirect_uri)
+                .await
+        }
+
+        // 1. A provider without a public client always requires a secret
+        let refused = exchange_without_secret(&ctx, &*provider, client_id, &redirect_uri)
+            .await
+            .unwrap_err();
+        assert_eq!(OAuthErrorCode::InvalidClient, refused.error);
+        assert_eq!(
+            Some("Client secret required".to_string()),
+            refused.error_description
+        );
+
+        // 2. A confidential client on a provider that has a public client still requires its
+        // secret. Only the configured public client is exempt.
+        assert_eq!(
+            Some("Client secret required".to_string()),
+            exchange_without_secret(&ctx, &*pkce_provider, client_id, &redirect_uri)
+                .await
+                .unwrap_err()
+                .error_description
+        );
+
+        // 3. The configured public client may omit its secret
+        assert_eq!(
+            public_client_id,
+            exchange_without_secret(&ctx, &*pkce_provider, public_client_id, &redirect_uri)
+                .await
+                .unwrap()
+                .id
+        );
+    }
+
+    /// A client that fails to authenticate with a secret from the basic Authorization header is
+    /// answered with 401, and one that sent its secret in the body is answered with 400.
+    #[tokio::test]
+    async fn failed_header_secrets_are_unauthorized() {
+        let (mut ctx, client, _) = mock_client().await;
+        let client_id = client.id;
+        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
+
+        let mut client_store = MockOAuthClientStore::new();
+        client_store
+            .expect_get()
+            .returning(move |_, _| Ok(Some(client.clone())));
+
+        let mut storage = MockStorage::new();
+        storage.oauth_client_store = Some(Arc::new(client_store));
+        ctx.set_storage(Arc::new(storage));
+
+        let provider = ctx
+            .get_oauth_provider(&OAuthProviderName::Google)
+            .await
+            .unwrap();
+
+        for (source, status) in [
+            (SecretSource::AuthorizationHeader, StatusCode::UNAUTHORIZED),
+            (SecretSource::Body, StatusCode::BAD_REQUEST),
+        ] {
+            let refused = CodeExchangeCredentials::Secret(ClientSecret::new(
+                client_id,
+                "wrong".to_string().into(),
+                source,
+            ))
+            .authenticate(&ctx, &*provider, &redirect_uri)
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(OAuthErrorCode::InvalidClient, refused.error);
+            assert_eq!(status, refused.status_code().as_status());
+        }
+    }
+
+    /// An authorization code exchange accepts a secret or a client id, and refuses a client
+    /// assertion even one that names a registered client.
+    #[test]
+    fn code_exchanges_accept_secrets_and_client_ids() {
+        let client_id = TypedUuid::new_v4();
+        let accepted = |credentials| CodeExchangeCredentials::try_from(credentials).is_ok();
+
+        assert!(accepted(Some(ClientCredentials::Secret(
+            ClientSecret::new(client_id, "secret".to_string().into(), SecretSource::Body,)
+        ))));
+        assert!(accepted(Some(ClientCredentials::Public(
+            PublicClient::new(client_id)
+        ))));
+
+        for credentials in [
+            Some(ClientCredentials::Assertion(ClientAssertion::new(
+                Some(client_id),
+                "assertion".to_string(),
+            ))),
+            None,
+        ] {
+            assert_eq!(
+                OAuthErrorCode::InvalidClient,
+                CodeExchangeCredentials::try_from(credentials)
+                    .err()
+                    .unwrap()
+                    .error
+            );
+        }
+    }
+
+    fn authorization_query(
+        client_id: TypedUuid<OAuthClientId>,
+        redirect_uri: &str,
+    ) -> super::AuthorizationQueryForm {
+        super::AuthorizationQueryForm {
+            client_id,
+            redirect_uri: redirect_uri.to_string(),
+            response_type: Some("code".to_string()),
+            state: Some("client state".to_string()),
+            scope: None,
+            code_challenge: Some(
+                PkceCodeChallenge::new_random_sha256()
+                    .0
+                    .as_str()
+                    .to_string(),
+            ),
+            code_challenge_method: Some("S256".to_string()),
+        }
+    }
+
+    /// Once the client and its redirect URI are verified, an invalid authorization request is
+    /// answered by redirecting the error and the state to the client. An unverified client or
+    /// redirect URI is never redirected to.
+    #[tokio::test]
+    async fn authorization_errors_are_redirected_to_verified_clients() {
+        let (mut ctx, client, _) = mock_client().await;
+        let client_id = client.id;
+        let redirect_uri = client.redirect_uris[0].redirect_uri.clone();
+
+        let mut client_store = MockOAuthClientStore::new();
+        client_store
+            .expect_get()
+            .with(eq(client_id), eq(false))
+            .returning(move |_, _| Ok(Some(client.clone())));
+        client_store.expect_get().returning(|_, _| Ok(None));
+        let mut storage = MockStorage::new();
+        storage.oauth_client_store = Some(Arc::new(client_store));
+        ctx.set_storage(Arc::new(storage));
+
+        let location = |redirect: dropshot::HttpResponseTemporaryRedirect| {
+            let response = redirect.to_result().unwrap();
+            url::Url::parse(response.headers().get(LOCATION).unwrap().to_str().unwrap()).unwrap()
+        };
+
+        let unsupported = authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(super::AuthorizationQueryForm {
+                response_type: Some("token".to_string()),
+                ..authorization_query(client_id, &redirect_uri)
+            }),
+        )
+        .await
+        .unwrap();
+        let unsupported = location(unsupported);
+        assert!(unsupported.as_str().starts_with(&redirect_uri));
+        assert_eq!(
+            vec![
+                ("error".to_string(), "unsupported_response_type".to_string()),
+                (
+                    "error_description".to_string(),
+                    "Only response_type=code is supported".to_string()
+                ),
+                ("state".to_string(), "client state".to_string()),
+            ],
+            unsupported.query_pairs().into_owned().collect::<Vec<_>>()
+        );
+
+        let missing_challenge = authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(super::AuthorizationQueryForm {
+                code_challenge: None,
+                ..authorization_query(client_id, &redirect_uri)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            location(missing_challenge)
+                .query_pairs()
+                .any(|(key, value)| key == "error" && value == "invalid_request")
+        );
+
+        let unknown_client = authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(authorization_query(TypedUuid::new_v4(), &redirect_uri)),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(OAuthErrorCode::InvalidClient, unknown_client.error);
+
+        let unregistered_redirect = authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(super::AuthorizationQueryForm {
+                response_type: Some("token".to_string()),
+                ..authorization_query(client_id, "https://elsewhere.example/callback")
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(OAuthErrorCode::InvalidRequest, unregistered_redirect.error);
     }
 }

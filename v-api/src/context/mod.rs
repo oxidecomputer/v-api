@@ -222,6 +222,8 @@ pub struct VContext<T> {
     pub user: UserContext<T>,
     #[cfg(feature = "sagas")]
     pub saga: SagaContext<T>,
+    #[cfg(feature = "mcp")]
+    mcp_provider: Option<OAuthProviderName>,
 }
 
 impl<T> Debug for VContext<T> {
@@ -532,6 +534,24 @@ where
             self.mapping.set_identity_resolver(name.clone(), resolver);
         }
         self.auth.insert_oauth_provider(name, provider_fn);
+    }
+
+    /// Register the provider that MCP clients sign in through. This enables MCP and replaces
+    /// any earlier MCP provider.
+    #[cfg(feature = "mcp")]
+    pub fn insert_mcp_oauth_provider(
+        &mut self,
+        name: OAuthProviderName,
+        provider_fn: Box<dyn OAuthProviderFn>,
+    ) {
+        self.insert_oauth_provider(name.clone(), provider_fn);
+        self.mcp_provider = Some(name);
+    }
+
+    /// Get the provider that MCP clients sign in through
+    #[cfg(feature = "mcp")]
+    pub fn mcp_provider(&self) -> Option<&OAuthProviderName> {
+        self.mcp_provider.as_ref()
     }
 
     pub async fn get_oauth_provider(
@@ -1294,6 +1314,8 @@ where
             user: user_ctx,
             #[cfg(feature = "sagas")]
             saga,
+            #[cfg(feature = "mcp")]
+            mcp_provider: None,
         })
     }
 }
