@@ -837,18 +837,33 @@ mod macros {
         };
     }
 
+    /// OpenID discovery and JWKS
     #[macro_export]
-    macro_rules! inject_endpoints {
+    macro_rules! inject_endpoints_well_known {
         ($api:ident) => {
             // .well-known
             $api.register(openid_configuration)
                 .expect("Failed to register endpoint");
             $api.register(jwks_json)
                 .expect("Failed to register endpoint");
+        };
+    }
 
-            // User Management
+    /// Calling user lookup
+    #[macro_export]
+    macro_rules! inject_endpoints_user {
+        ($api:ident) => {
+            // Self
             $api.register(get_self)
                 .expect("Failed to register endpoint");
+        };
+    }
+
+    /// User, group, and mapper management
+    #[macro_export]
+    macro_rules! inject_endpoints_user_admin {
+        ($api:ident) => {
+            // User Management
             $api.register(list_api_users)
                 .expect("Failed to register endpoint");
             $api.register(get_api_user)
@@ -897,7 +912,47 @@ mod macros {
                 .expect("Failed to register endpoint");
             $api.register(delete_mapper)
                 .expect("Failed to register endpoint");
+        };
+    }
 
+    /// OAuth login flows
+    #[macro_export]
+    macro_rules! inject_endpoints_oauth {
+        ($api:ident) => {
+            // OAuth Authorization Login
+            $api.register(authz_code_redirect)
+                .expect("Failed to register endpoint");
+            $api.register(authz_code_callback)
+                .expect("Failed to register endpoint");
+            $api.register(authz_code_exchange)
+                .expect("Failed to register endpoint");
+
+            // OAuth Login
+            $api.register(get_web_pkce_provider)
+                .expect("Failed to register endpoint");
+            $api.register(get_device_provider)
+                .expect("Failed to register endpoint");
+            $api.register(device_authz)
+                .expect("Failed to register endpoint");
+            $api.register(exchange_device_token)
+                .expect("Failed to register endpoint");
+        };
+    }
+
+    /// Service account tokens via the OAuth client credentials grant
+    #[macro_export]
+    macro_rules! inject_endpoints_service_account {
+        ($api:ident) => {
+            // Client Credentials
+            $api.register(client_credentials_token)
+                .expect("Failed to register endpoint");
+        };
+    }
+
+    /// OAuth client management
+    #[macro_export]
+    macro_rules! inject_endpoints_oauth_admin {
+        ($api:ident) => {
             // OAuth Client Management
             $api.register(list_oauth_clients)
                 .expect("Failed to register endpoint");
@@ -927,29 +982,25 @@ mod macros {
                 .expect("Failed to register endpoint");
             $api.register(delete_oauth_client_key)
                 .expect("Failed to register endpoint");
+        };
+    }
 
-            // OAuth Authorization Login
-            $api.register(authz_code_redirect)
+    /// Magic link login
+    #[macro_export]
+    macro_rules! inject_endpoints_magic_link {
+        ($api:ident) => {
+            // Magic Link Login
+            $api.register(magic_link_send)
                 .expect("Failed to register endpoint");
-            $api.register(authz_code_callback)
+            $api.register(magic_link_exchange)
                 .expect("Failed to register endpoint");
-            $api.register(authz_code_exchange)
-                .expect("Failed to register endpoint");
+        };
+    }
 
-            // OAuth Login
-            $api.register(get_web_pkce_provider)
-                .expect("Failed to register endpoint");
-            $api.register(get_device_provider)
-                .expect("Failed to register endpoint");
-            $api.register(device_authz)
-                .expect("Failed to register endpoint");
-            $api.register(exchange_device_token)
-                .expect("Failed to register endpoint");
-
-            // Client Credentials
-            $api.register(client_credentials_token)
-                .expect("Failed to register endpoint");
-
+    /// Magic link client management
+    #[macro_export]
+    macro_rules! inject_endpoints_magic_link_admin {
+        ($api:ident) => {
             // Magic Link Client Management
             $api.register(list_magic_links)
                 .expect("Failed to register endpoint");
@@ -965,17 +1016,33 @@ mod macros {
                 .expect("Failed to register endpoint");
             $api.register(delete_magic_link_redirect_uri)
                 .expect("Failed to register endpoint");
+        };
+    }
 
-            // Magic Link Login
-            $api.register(magic_link_send)
-                .expect("Failed to register endpoint");
-            $api.register(magic_link_exchange)
-                .expect("Failed to register endpoint");
-
+    /// Local development mock login. Gated on the invoking crate's `local-dev` feature.
+    #[macro_export]
+    macro_rules! inject_endpoints_local_dev {
+        ($api:ident) => {
             // Local development mock login
             #[cfg(feature = "local-dev")]
             $api.register(local_login)
                 .expect("Failed to register endpoint");
+        };
+    }
+
+    /// Every endpoint defined by `v_system_endpoints`
+    #[macro_export]
+    macro_rules! inject_endpoints {
+        ($api:ident) => {
+            $crate::inject_endpoints_well_known!($api);
+            $crate::inject_endpoints_user!($api);
+            $crate::inject_endpoints_user_admin!($api);
+            $crate::inject_endpoints_oauth!($api);
+            $crate::inject_endpoints_service_account!($api);
+            $crate::inject_endpoints_oauth_admin!($api);
+            $crate::inject_endpoints_magic_link!($api);
+            $crate::inject_endpoints_magic_link_admin!($api);
+            $crate::inject_endpoints_local_dev!($api);
         };
     }
 
@@ -1022,7 +1089,7 @@ mod macros {
 
     #[cfg(feature = "sagas")]
     #[macro_export]
-    macro_rules! inject_v_saga_endpoints {
+    macro_rules! inject_endpoints_saga {
         ($api:ident) => {
             // Saga endpoints
             $api.register(list_sagas)
@@ -1053,7 +1120,7 @@ mod macros {
 
     #[cfg(feature = "metrics")]
     #[macro_export]
-    macro_rules! inject_v_metrics_endpoints {
+    macro_rules! inject_endpoints_metrics {
         ($api:ident) => {
             // Metrics endpoints
             $api.register(metrics)
