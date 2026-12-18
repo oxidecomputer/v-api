@@ -4,8 +4,7 @@
 
 use chrono::{TimeDelta, Utc};
 use dropshot::{
-    Body, ErrorStatusCode, HttpError, HttpResponseHeaders, HttpResponseOk, Method, Path,
-    RequestContext, TypedBody,
+    Body, HttpError, HttpResponseHeaders, HttpResponseOk, Method, Path, RequestContext, TypedBody,
 };
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use hyper::body::Bytes;
@@ -29,6 +28,7 @@ use v_model::{
 use super::super::OAuthProviderNameParam;
 use super::client_auth::{ClientAuthenticated, ClientCredentials};
 use super::token::{AccessTokenResponse, TokenGrant};
+use crate::authn::audience::Audience;
 use crate::context::login::LoginAttemptCode;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
@@ -271,7 +271,8 @@ pub struct DeviceTokenExchangeRequest {
     pub device_code: String,
     pub grant_type: String,
     /// A resource indicator (RFC 8707 §2). Device tokens are only issued for
-    /// the REST API, so any resource is refused.
+    /// the REST API, so any other resource is refused.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     pub resource: Option<String>,
 }
 
@@ -286,9 +287,49 @@ struct UpstreamDeviceTokenRequest {
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ProxyTokenError {
-    error: String,
+    error: UpstreamErrorCode,
     error_description: Option<String>,
     error_uri: Option<String>,
+}
+
+/// The error code of an upstream answer to a device token request
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpstreamErrorCode {
+    AuthorizationPending,
+    SlowDown,
+    AccessDenied,
+    ExpiredToken,
+    InvalidGrant,
+    InvalidClient,
+    InvalidRequest,
+    InvalidScope,
+    UnauthorizedClient,
+    UnsupportedGrantType,
+    #[serde(other)]
+    Unrecognized,
+}
+
+impl UpstreamErrorCode {
+    /// Get the error that the client of a device token request is answered with. The codes of
+    /// RFC 8628 §3.5 describe the device grant and are passed on. The other codes of RFC 6749
+    /// §5.2 describe a fault in the request that the service made upstream. They are answered as
+    /// a server error.
+    /// A code that is specific to the provider is taken to reject the device code.
+    fn client_error(self) -> OAuthErrorCode {
+        match self {
+            Self::AuthorizationPending => OAuthErrorCode::AuthorizationPending,
+            Self::SlowDown => OAuthErrorCode::SlowDown,
+            Self::AccessDenied => OAuthErrorCode::AccessDenied,
+            Self::ExpiredToken => OAuthErrorCode::ExpiredToken,
+            Self::InvalidGrant | Self::Unrecognized => OAuthErrorCode::InvalidGrant,
+            Self::InvalidClient
+            | Self::InvalidRequest
+            | Self::InvalidScope
+            | Self::UnauthorizedClient
+            | Self::UnsupportedGrantType => OAuthErrorCode::ServerError,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
@@ -310,7 +351,8 @@ pub async fn exchange_device_token_op<T>(
 where
     T: VAppPermission + PermissionStorage,
 {
-    let grant = DeviceCodeRequest::try_from(body.body)?.grant(body.credentials)?;
+    let grant = DeviceCodeRequest::try_from(body.body)?
+        .grant(rqctx.v_ctx().public_url(), body.credentials)?;
     let response = TokenGrant::DeviceCode(grant)
         .exchange(rqctx.v_ctx(), Some(&path.into_inner().provider))
         .await?;
@@ -330,7 +372,8 @@ pub struct DeviceCodeGrant {
 pub struct DeviceCodeRequest {
     pub device_code: String,
     /// A resource indicator (RFC 8707 §2). Device tokens are only issued for
-    /// the REST API, so any resource is refused.
+    /// the REST API, so any other resource is refused.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     pub resource: Option<String>,
 }
 
@@ -347,10 +390,9 @@ impl TryFrom<Option<ClientCredentials>> for DeviceClient {
             Some(ClientCredentials::Public(client)) => Ok(Self {
                 client_id: client.client_id(),
             }),
-            Some(_) => Err(OAuthErrorResponse::new(
-                OAuthErrorCode::InvalidClient,
-                Some("Device clients must send only their client_id"),
-            )),
+            Some(credentials) => {
+                Err(credentials.refuse("Device clients must send only their client_id"))
+            }
             None => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidClient,
                 Some("Missing client_id"),
@@ -361,15 +403,19 @@ impl TryFrom<Option<ClientCredentials>> for DeviceClient {
 
 impl DeviceCodeRequest {
     /// Get the grant of the request for the device client that sent it
-    pub(crate) fn grant(self, client: DeviceClient) -> Result<DeviceCodeGrant, OAuthErrorResponse> {
-        match self.resource {
-            None => Ok(DeviceCodeGrant {
+    pub(crate) fn grant(
+        self,
+        public_url: &str,
+        client: DeviceClient,
+    ) -> Result<DeviceCodeGrant, OAuthErrorResponse> {
+        match Audience::for_resource(public_url, self.resource.as_deref()) {
+            Some(Audience::Api) => Ok(DeviceCodeGrant {
                 client_id: client.client_id,
                 device_code: self.device_code,
             }),
-            Some(_) => Err(OAuthErrorResponse::new(
+            _ => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidTarget,
-                Some("Device code grants do not accept a resource"),
+                Some("Device tokens are only issued for the REST API"),
             )),
         }
     }
@@ -583,19 +629,26 @@ fn upstream_token_error(
     status: StatusCode,
 ) -> OAuthErrorResponse {
     match serde_json::from_slice::<ProxyTokenError>(bytes) {
-        Ok(error) => {
-            tracing::debug!(
-                ?error,
-                provider_name,
-                "Parsed error response from OAuth provider"
-            );
-
-            let code = serde_json::from_value(serde_json::Value::String(error.error))
-                .unwrap_or(OAuthErrorCode::InvalidGrant);
-            let status =
-                ErrorStatusCode::from_status(status).unwrap_or(ErrorStatusCode::BAD_REQUEST);
-            OAuthErrorResponse::new(code, error.error_description.as_deref()).with_status(status)
-        }
+        Ok(error) => match error.error.client_error() {
+            OAuthErrorCode::ServerError => {
+                tracing::error!(
+                    ?error,
+                    ?status,
+                    provider_name,
+                    "OAuth provider rejected the device token request of the service"
+                );
+                OAuthErrorResponse::new(OAuthErrorCode::ServerError, None)
+            }
+            code => {
+                tracing::debug!(
+                    ?error,
+                    ?status,
+                    provider_name,
+                    "Parsed error response from OAuth provider"
+                );
+                OAuthErrorResponse::new(code, error.error_description.as_deref())
+            }
+        },
         Err(_) => {
             tracing::warn!("Remote OAuth provider returned a response that we do not understand");
 
@@ -844,8 +897,9 @@ mod tests {
         serde_json::to_value(error).unwrap()
     }
 
-    /// The upstream answers of RFC 8628 §3.5 keep their code and status. An unknown code is
-    /// reported as invalid_grant and a body that is not an OAuth error as access_denied.
+    /// The upstream answers of RFC 8628 §3.5 keep their code and are answered with 400. An
+    /// unknown code is reported as invalid_grant. An error in the request that the service made
+    /// upstream is a server error. A body that is not an OAuth error is access_denied.
     #[test]
     fn upstream_device_answers_become_oauth_errors() {
         let pending = upstream_token_error(
@@ -871,6 +925,26 @@ mod tests {
         );
         assert_eq!(json!({ "error": "invalid_grant" }), error_json(&unknown));
 
+        for code in [
+            "invalid_client",
+            "invalid_request",
+            "invalid_scope",
+            "unauthorized_client",
+            "unsupported_grant_type",
+        ] {
+            let misconfigured = upstream_token_error(
+                "github",
+                format!(r#"{{"error":"{code}","error_description":"bad client secret"}}"#)
+                    .as_bytes(),
+                StatusCode::UNAUTHORIZED,
+            );
+            assert_eq!(
+                json!({ "error": "server_error" }),
+                error_json(&misconfigured)
+            );
+            assert_eq!(500, misconfigured.status_code().as_u16(), "{code}");
+        }
+
         let malformed = upstream_token_error("github", b"<html>", StatusCode::BAD_GATEWAY);
         assert_eq!(
             json!({ "error": "access_denied", "error_description": "github returned a malformed response" }),
@@ -878,20 +952,26 @@ mod tests {
         );
     }
 
-    /// Device tokens are only issued for the REST API, so a request that names any resource is
-    /// refused.
+    /// Device tokens are only issued for the REST API, so a request may name the REST API as its
+    /// resource and a request that names any other resource is refused.
     #[test]
-    fn device_codes_refuse_resources() {
-        let client = DeviceClient {
+    fn device_tokens_are_issued_for_the_api() {
+        let client = || DeviceClient {
             client_id: TypedUuid::new_v4(),
         };
-        let refused = DeviceCodeRequest {
+        let request = |resource: &str| DeviceCodeRequest {
             device_code: "device-code".to_string(),
-            resource: Some("https://api.example.com".to_string()),
+            resource: Some(resource.to_string()),
+        };
+        let public_url = "https://api.example.com";
+
+        assert!(request(public_url).grant(public_url, client()).is_ok());
+        for resource in [
+            "https://api.example.com/mcp",
+            "https://elsewhere.example.com",
+        ] {
+            let refused = request(resource).grant(public_url, client()).err().unwrap();
+            assert_eq!(OAuthErrorCode::InvalidTarget, refused.error);
         }
-        .grant(client)
-        .err()
-        .unwrap();
-        assert_eq!(OAuthErrorCode::InvalidTarget, refused.error);
     }
 }

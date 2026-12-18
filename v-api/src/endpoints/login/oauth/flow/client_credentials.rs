@@ -13,7 +13,7 @@ use super::{
     requested_scope,
     token::AccessTokenResponse,
 };
-use crate::{context::VContext, permissions::VAppPermission};
+use crate::{authn::audience::Audience, context::VContext, permissions::VAppPermission};
 
 /// A client credentials token request (RFC 6749 §4.4.2)
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -23,7 +23,8 @@ pub struct ClientCredentialsRequest {
     /// account holds.
     pub scope: Option<String>,
     /// A resource indicator (RFC 8707 §2). Client credentials tokens are only
-    /// issued for the REST API, so any resource is refused.
+    /// issued for the REST API, so any other resource is refused.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     pub resource: Option<String>,
 }
 
@@ -38,16 +39,17 @@ impl ClientCredentialsRequest {
     /// Get the grant of the request for the client that sent the assertion
     pub(crate) fn grant(
         self,
+        public_url: &str,
         assertion: ClientAssertion,
     ) -> Result<ClientCredentialsGrant, OAuthErrorResponse> {
-        match self.resource {
-            None => Ok(ClientCredentialsGrant {
+        match Audience::for_resource(public_url, self.resource.as_deref()) {
+            Some(Audience::Api) => Ok(ClientCredentialsGrant {
                 scope: self.scope,
                 assertion,
             }),
-            Some(_) => Err(OAuthErrorResponse::new(
+            _ => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidTarget,
-                Some("Client credentials grants do not accept a resource"),
+                Some("Client credentials tokens are only issued for the REST API"),
             )),
         }
     }
@@ -59,10 +61,9 @@ impl TryFrom<Option<ClientCredentials>> for ClientAssertion {
     fn try_from(credentials: Option<ClientCredentials>) -> Result<Self, Self::Error> {
         match credentials {
             Some(ClientCredentials::Assertion(assertion)) => Ok(assertion),
-            Some(_) => Err(OAuthErrorResponse::new(
-                OAuthErrorCode::InvalidClient,
-                Some("Clients must authenticate only with a client assertion"),
-            )),
+            Some(credentials) => {
+                Err(credentials.refuse("Clients must authenticate only with a client assertion"))
+            }
             None => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidClient,
                 Some("Missing client_assertion"),
@@ -333,7 +334,7 @@ mod tests {
             scope: scope.map(|scope| scope.to_string()),
             resource: None,
         }
-        .grant(assertion)
+        .grant("https://api.example.com", assertion)
         .unwrap()
     }
 
@@ -570,17 +571,30 @@ mod tests {
         assert!(fixture.recorded.lock().unwrap().tokens.is_empty());
     }
 
-    /// Client credentials tokens are only issued for the REST API, so a request that names any
-    /// resource is refused.
+    /// Client credentials tokens are only issued for the REST API, so a request may name the REST
+    /// API as its resource and a request that names any other resource is refused.
     #[test]
-    fn client_credentials_refuse_resources() {
-        let refused = ClientCredentialsRequest {
+    fn client_credentials_are_issued_for_the_api() {
+        let request = |resource: &str| ClientCredentialsRequest {
             scope: None,
-            resource: Some("https://api.example.com".to_string()),
+            resource: Some(resource.to_string()),
+        };
+        let public_url = "https://api.example.com";
+
+        assert!(
+            request(public_url)
+                .grant(public_url, asserted(None, "assertion".to_string()))
+                .is_ok()
+        );
+        for resource in [
+            "https://api.example.com/mcp",
+            "https://elsewhere.example.com",
+        ] {
+            let refused = request(resource)
+                .grant(public_url, asserted(None, "assertion".to_string()))
+                .err()
+                .unwrap();
+            assert_eq!(super::OAuthErrorCode::InvalidTarget, refused.error);
         }
-        .grant(asserted(None, "assertion".to_string()))
-        .err()
-        .unwrap();
-        assert_eq!(super::OAuthErrorCode::InvalidTarget, refused.error);
     }
 }

@@ -48,7 +48,9 @@ pub struct AccessTokenResponse {
     pub access_token: String,
     pub token_type: String,
     pub expires_in: i64,
-    /// The scope granted to the access token. An empty string indicates no permissions.
+    /// The scope granted to the access token. The scope is omitted when the token holds no
+    /// permissions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scope: String,
     /// The access token issued by the upstream identity provider. It is only returned from an
     /// authorization code exchange that requested it by a user who holds the
@@ -71,6 +73,7 @@ pub(crate) enum TokenGrant {
 impl TokenGrant {
     /// Get the grant of a token request for the client that sent it
     fn new(
+        public_url: &str,
         request: TokenRequest,
         credentials: Option<ClientCredentials>,
         request_idp_token: bool,
@@ -80,10 +83,10 @@ impl TokenGrant {
                 request.grant(credentials.try_into()?, request_idp_token),
             )),
             TokenRequest::ClientCredentials(request) => Ok(Self::ClientCredentials(
-                request.grant(credentials.try_into()?)?,
+                request.grant(public_url, credentials.try_into()?)?,
             )),
             TokenRequest::DeviceCode(request) => Ok(Self::DeviceCode(
-                request.grant(DeviceClient::try_from(credentials)?)?,
+                request.grant(public_url, DeviceClient::try_from(credentials)?)?,
             )),
             TokenRequest::Unsupported => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::UnsupportedGrantType,
@@ -188,6 +191,7 @@ where
     T: VAppPermission + PermissionStorage,
 {
     let grant = TokenGrant::new(
+        rqctx.v_ctx().public_url(),
         body.body,
         body.credentials,
         query.into_inner().request_idp_token,
@@ -221,6 +225,32 @@ mod tests {
         decode_form(body)
     }
 
+    /// A token that holds no permissions is answered without a scope (RFC 6749 §3.3).
+    #[test]
+    fn empty_scopes_are_omitted() {
+        let response = AccessTokenResponse {
+            access_token: "token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in: 60,
+            scope: String::new(),
+            idp_token: None,
+            idp_refresh_token: None,
+        };
+
+        assert_eq!(None, serde_json::to_value(&response).unwrap().get("scope"));
+    }
+
+    /// Parameters that are sent without a value are read as omitted.
+    #[test]
+    fn parameters_without_a_value_are_omitted() {
+        assert!(matches!(
+            decode(
+                "grant_type=authorization_code&code=c&code_verifier=v&redirect_uri=https%3A%2F%2Fclient&client_id=&resource="
+            ),
+            Ok((None, TokenRequest::AuthorizationCode(grant))) if grant.resource.is_none()
+        ));
+    }
+
     /// Each grant type selects its own request, and every other grant type is unsupported.
     #[test]
     fn grant_type_selects_the_request() {
@@ -248,6 +278,15 @@ mod tests {
         assert!(matches!(
             decode("grant_type=password&username=u&password=p"),
             Ok((_, TokenRequest::Unsupported))
+        ));
+    }
+
+    /// An authorization code request may omit its redirect URI (OAuth 2.1 §10.2).
+    #[test]
+    fn code_requests_may_omit_the_redirect_uri() {
+        assert!(matches!(
+            decode("grant_type=authorization_code&code=c&code_verifier=v"),
+            Ok((None, TokenRequest::AuthorizationCode(grant))) if grant.redirect_uri.is_none()
         ));
     }
 

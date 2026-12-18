@@ -39,6 +39,7 @@ use super::{
     token_response,
 };
 use crate::context::login::LoginAttemptCode;
+use crate::context::oauth::ClientAuthenticationError;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
     authn::audience::Audience,
@@ -114,22 +115,30 @@ fn login_attempt_clear_cookies(public_url: &str) -> Result<Vec<HeaderValue>, Htt
 #[derive(Debug, Deserialize, JsonSchema)]
 struct AuthorizationQueryForm {
     client_id: TypedUuid<OAuthClientId>,
-    redirect_uri: String,
+    /// A redirect uri that is registered to the requested client. A client
+    /// with only one registered redirect URI may omit it.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    redirect_uri: Option<String>,
     /// Must be "code".
     #[schemars(required)]
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     response_type: Option<String>,
-    #[schemars(required)]
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     state: Option<String>,
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     scope: Option<String>,
     /// PKCE code challenge (RFC 7636 §4.2). Required for all authorization
     /// code flows.
     #[schemars(required)]
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     code_challenge: Option<String>,
     /// PKCE code challenge method. Must be "S256".
     #[schemars(required)]
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     code_challenge_method: Option<String>,
-    /// The resource that the access token is requested for (RFC 8707 §2). The REST API is
-    /// requested when it is absent.
+    /// The resource that the access token is requested for (RFC 8707 §2). If
+    /// omitted it is assumed that this is a request for the REST API
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     resource: Option<String>,
 }
 
@@ -217,8 +226,7 @@ fn validate_response_type(response_type: Option<&str>) -> Result<(), OAuthErrorR
 
 /// A validated authorization request
 struct AuthorizationRequest {
-    redirect_uri: String,
-    state: String,
+    state: Option<String>,
     scope: String,
     code_challenge: String,
     code_challenge_method: String,
@@ -276,7 +284,7 @@ where
                     .ok_or_else(|| {
                         OAuthErrorResponse::new(
                             OAuthErrorCode::InvalidScope,
-                            Some(format!("Scope {scope} is not available to MCP clients").as_str()),
+                            Some("A requested scope is not available to MCP clients"),
                         )
                     })
             })
@@ -321,10 +329,7 @@ impl AuthorizationRequest {
             let scope = requested_scope::<T>(query.scope.as_deref())?;
 
             Ok(Self {
-                redirect_uri: query.redirect_uri,
-                state: query.state.ok_or_else(|| {
-                    OAuthErrorResponse::new(OAuthErrorCode::InvalidRequest, Some("Missing state"))
-                })?,
+                state: query.state,
                 scope,
                 code_challenge,
                 code_challenge_method,
@@ -386,24 +391,34 @@ where
         .get_registered_client(
             &ctx.builtin_registration_user(),
             &query.client_id,
-            &query.redirect_uri,
+            query.redirect_uri.as_deref(),
         )
         .await?;
+    let redirect_uri = query
+        .redirect_uri
+        .clone()
+        .or_else(|| {
+            client
+                .redirect_uris
+                .first()
+                .map(|registered| registered.redirect_uri.clone())
+        })
+        .ok_or(ClientAuthenticationError::UnknownRedirectUri)?;
 
-    tracing::debug!(?client.id, ?query.redirect_uri, "Verified client id and redirect uri");
+    tracing::debug!(?client.id, ?redirect_uri, "Verified client id and redirect uri");
 
-    let redirect_uri = query.redirect_uri.clone();
     let state = query.state.clone();
 
-    match start_login(ctx, provider, &client, query).await {
+    match start_login(ctx, provider, &client, redirect_uri.clone(), query).await {
         Ok(redirect) => Ok(redirect),
-        Err(error) => error_redirect(&redirect_uri, state.as_deref(), &error),
+        Err(error) => error_redirect(&redirect_uri, ctx.public_url(), state.as_deref(), &error),
     }
 }
 
 /// Send an authorization error to the client through its redirect URI (RFC 6749 §4.1.2.1)
 fn error_redirect(
     redirect_uri: &str,
+    issuer: &str,
     state: Option<&str>,
     error: &OAuthErrorResponse,
 ) -> Result<HttpResponseTemporaryRedirect, OAuthErrorResponse> {
@@ -421,6 +436,7 @@ fn error_redirect(
         if let Some(state) = state {
             pairs.append_pair("state", state);
         }
+        pairs.append_pair("iss", issuer);
     }
 
     Ok(http_response_temporary_redirect(url.to_string())?)
@@ -431,6 +447,7 @@ async fn start_login<T>(
     ctx: &VContext<T>,
     provider: &OAuthProviderName,
     client: &OAuthClient,
+    redirect_uri: String,
     query: AuthorizationQueryForm,
 ) -> Result<HttpResponseTemporaryRedirect, OAuthErrorResponse>
 where
@@ -453,7 +470,7 @@ where
     let mut attempt = NewLoginAttempt::new(
         provider.name().to_string(),
         client.id,
-        Some(request.redirect_uri),
+        Some(redirect_uri),
         scope,
         "authorization_code".to_string(),
     )
@@ -466,19 +483,21 @@ where
     // TODO: Make this configurable
     attempt.expires_at = Some(Utc::now().add(TimeDelta::try_minutes(5).unwrap()));
 
-    // Store the client's state value as-is. Per RFC 6749 §4.1.1, the authorization server
-    // MUST return the state parameter unmodified. The value will be properly percent-encoded
-    // when it is placed into the redirect URL by `callback_url()` via `append_pair`.
-    attempt.state = Some(request.state);
+    // Store the client's state value as-is. Per RFC 6749 §4.1.1, the
+    // authorization server MUST return the state parameter unmodified. The
+    // value will be properly percent-encoded when it is placed into the
+    // redirect URL by `callback_url()` via `append_pair`.
+    attempt.state = request.state;
 
-    // Always store the client's PKCE challenge so we can verify it during the token exchange.
-    // This is the client-to-v-api PKCE leg and is mandatory for all flows.
+    // Always store the client's PKCE challenge so we can verify it during the
+    // token exchange. This is the client-to-v-api PKCE leg and is mandatory
+    // for all flows.
     attempt.pkce_challenge = Some(request.code_challenge);
     attempt.pkce_challenge_method = Some(request.code_challenge_method);
     attempt.resource = Some(audience.uri(ctx.public_url()));
 
-    // If the remote provider supports PKCE, also set up a challenge for the v-api-to-remote leg.
-    // This is independent of the client-to-v-api PKCE above.
+    // If the remote provider supports PKCE, also set up a challenge for the
+    // v-api-to-remote leg. This is independent of the client-to-v-api PKCE above.
     let remote_pkce_challenge = if provider.supports_pkce() {
         let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
         attempt.provider_pkce_verifier = Some(pkce_verifier.secret().to_string());
@@ -756,7 +775,7 @@ where
     };
 
     // Redirect back to the original authenticator
-    attempt.callback_url().map_err(|err| {
+    attempt.callback_url(ctx.public_url()).map_err(|err| {
         tracing::error!(?err, redirect_uri = ?attempt.redirect_uri, "Login attempt contains an invalid redirect URI");
         to_internal_error(err)
     })?.ok_or_else(|| {
@@ -776,10 +795,12 @@ pub struct OAuthAuthzCodeExchangeBody {
     pub redirect_uri: String,
     pub grant_type: String,
     pub code: String,
-    /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization code exchanges.
+    /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization
+    /// code exchanges.
     pub code_verifier: String,
-    /// The resource that the access token is requested for (RFC 8707 §2). It must be the
-    /// resource that was authorized.
+    /// The resource that the access token is requested for (RFC 8707 §2). It
+    /// must be the resource that was authorized.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     pub resource: Option<String>,
 }
 
@@ -842,12 +863,19 @@ impl From<AccessTokenResponse> for OAuthAuthzCodeExchangeResponse {
 /// credentials
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AuthorizationCodeRequest {
-    pub redirect_uri: String,
+    /// The redirect URI that the authorization request was sent with. OAuth 2.1
+    /// clients do not send it, because PKCE already binds the code to the
+    /// client (OAuth 2.1 §10.2). When it is sent it must match the redirect
+    /// URI of the authorization request.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    pub redirect_uri: Option<String>,
     pub code: String,
-    /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization code exchanges.
+    /// PKCE code verifier (RFC 7636 §4.1). Required for all authorization
+    /// code exchanges.
     pub code_verifier: String,
-    /// The resource that the access token is requested for (RFC 8707 §2). It must be the
-    /// resource that was authorized.
+    /// The resource that the access token is requested for (RFC 8707 §2). It
+    /// must be the resource that was authorized.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
     pub resource: Option<String>,
 }
 
@@ -858,7 +886,7 @@ impl TryFrom<OAuthAuthzCodeExchangeBody> for AuthorizationCodeRequest {
     fn try_from(body: OAuthAuthzCodeExchangeBody) -> Result<Self, Self::Error> {
         if body.grant_type == "authorization_code" {
             Ok(Self {
-                redirect_uri: body.redirect_uri,
+                redirect_uri: Some(body.redirect_uri),
                 code: body.code,
                 code_verifier: body.code_verifier,
                 resource: body.resource,
@@ -887,7 +915,8 @@ impl AuthorizationCodeRequest {
     }
 }
 
-/// An authorization code grant along with the credentials of the client that presents it
+/// An authorization code grant along with the credentials of the client that
+/// presents it
 pub struct AuthorizationCodeGrant {
     request: AuthorizationCodeRequest,
     client: CodeExchangeCredentials,
@@ -900,7 +929,8 @@ impl AuthorizationCodeGrant {
         LoginAttemptCode::AuthorizationCode(&self.request.code)
     }
 
-    /// Exchange the login attempt of this grant for an access token through the provider
+    /// Exchange the login attempt of this grant for an access token through
+    /// the provider
     pub(crate) async fn exchange<T>(
         self,
         ctx: &VContext<T>,
@@ -910,9 +940,12 @@ impl AuthorizationCodeGrant {
     where
         T: VAppPermission + PermissionStorage,
     {
+        let redirect_uri =
+            exchange_redirect_uri(self.request.redirect_uri, attempt.redirect_uri.as_deref())?;
+
         let client = self
             .client
-            .authenticate(ctx, provider, &self.request.redirect_uri)
+            .authenticate(ctx, provider, &redirect_uri)
             .await?;
 
         tracing::debug!("Authenticated client for code exchange");
@@ -920,7 +953,7 @@ impl AuthorizationCodeGrant {
         let attempt = verify_login_attempt(
             attempt,
             client.id,
-            &self.request.redirect_uri,
+            &redirect_uri,
             &self.request.code_verifier,
         )?;
 
@@ -1017,20 +1050,46 @@ impl CodeExchangeCredentials {
                     ctx,
                 )
                 .await
-                .map_err(|error| OAuthErrorResponse::from(error).for_secret_from(secret.source())),
-            Self::Public(client) if is_public_client(provider, &client.client_id()) => Ok(ctx
+                .map_err(|error| exchange_error(error).for_secret_from(secret.source())),
+            Self::Public(client) if is_public_client(provider, &client.client_id()) => ctx
                 .oauth
                 .get_registered_client(
                     &ctx.builtin_registration_user(),
                     &client.client_id(),
-                    redirect_uri,
+                    Some(redirect_uri),
                 )
-                .await?),
+                .await
+                .map_err(exchange_error),
             Self::Public(_) => Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidClient,
                 Some("Client secret required"),
             )),
         }
+    }
+}
+
+/// Get the redirect URI that a code exchange is checked against. A request without a redirect URI
+/// is checked against the redirect URI of its login attempt (OAuth 2.1 §10.2).
+fn exchange_redirect_uri(
+    requested: Option<String>,
+    authorized: Option<&str>,
+) -> Result<String, OAuthErrorResponse> {
+    requested
+        .or_else(|| authorized.map(str::to_string))
+        .ok_or_else(|| {
+            OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Invalid redirect uri"))
+        })
+}
+
+/// Get the error that a code exchange answers a failed client authentication with. A redirect URI
+/// that is not registered to the client can not be the one that the code was issued to (RFC 6749
+/// §5.2).
+fn exchange_error(error: ClientAuthenticationError) -> OAuthErrorResponse {
+    match error {
+        ClientAuthenticationError::UnknownRedirectUri => {
+            OAuthErrorResponse::new(OAuthErrorCode::InvalidGrant, Some("Invalid redirect uri"))
+        }
+        error => OAuthErrorResponse::from(error),
     }
 }
 
@@ -1217,6 +1276,7 @@ mod tests {
         OAuthAuthzCodeExchangeBody, audience_scope, authorized_audience, authz_code_redirect,
         granted_audience, oauth_redirect_response,
     };
+    use crate::context::oauth::ClientAuthenticationError;
     use crate::endpoints::login::oauth::OAuthProvider;
     use v_model::OAuthClientId;
 
@@ -1577,7 +1637,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            "https://test.oxeng.dev/callback?state=ox_state&error=server_error".to_string(),
+            "https://test.oxeng.dev/callback?state=ox_state&error=server_error&iss=https%3A%2F%2Ftest_public_url".to_string(),
             location
         );
     }
@@ -1649,7 +1709,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            "https://test.oxeng.dev/callback?state=ox_state&error=access_denied".to_string(),
+            "https://test.oxeng.dev/callback?state=ox_state&error=access_denied&iss=https%3A%2F%2Ftest_public_url".to_string(),
             location
         );
     }
@@ -1721,7 +1781,7 @@ mod tests {
         let lock = extracted_code.lock();
         assert_eq!(
             format!(
-                "https://test.oxeng.dev/callback?state=ox_state&code={}",
+                "https://test.oxeng.dev/callback?state=ox_state&code={}&iss=https%3A%2F%2Ftest_public_url",
                 lock.unwrap().as_ref().unwrap()
             ),
             location
@@ -2996,7 +3056,7 @@ mod tests {
     ) -> super::AuthorizationQueryForm {
         super::AuthorizationQueryForm {
             client_id,
-            redirect_uri: redirect_uri.to_string(),
+            redirect_uri: Some(redirect_uri.to_string()),
             response_type: Some("code".to_string()),
             state: Some("client state".to_string()),
             scope: None,
@@ -3009,6 +3069,18 @@ mod tests {
             code_challenge_method: Some("S256".to_string()),
             resource: None,
         }
+    }
+
+    /// A client that relies on PKCE for CSRF protection may omit the state (OAuth 2.1 §4.1.1).
+    #[test]
+    fn authorization_requests_may_omit_the_state() {
+        let request =
+            super::AuthorizationRequest::parse::<VPermission>(super::AuthorizationQueryForm {
+                state: None,
+                ..authorization_query(TypedUuid::new_v4(), "https://example.com/callback")
+            })
+            .unwrap();
+        assert_eq!(None, request.state);
     }
 
     /// Once the client and its redirect URI are verified, an invalid authorization request is
@@ -3047,6 +3119,20 @@ mod tests {
         .unwrap();
         let unsupported = location(unsupported);
         assert!(unsupported.as_str().starts_with(&redirect_uri));
+
+        // A client with a single registered redirect URI is answered there when it omits one
+        let omitted = authz_code_redirect(
+            &ctx,
+            &OAuthProviderName::Google,
+            super::AuthorizationQuery(super::AuthorizationQueryForm {
+                response_type: Some("token".to_string()),
+                redirect_uri: None,
+                ..authorization_query(client_id, &redirect_uri)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(location(omitted).as_str().starts_with(&redirect_uri));
         assert_eq!(
             vec![
                 ("error".to_string(), "unsupported_response_type".to_string()),
@@ -3055,6 +3141,7 @@ mod tests {
                     "Only response_type=code is supported".to_string()
                 ),
                 ("state".to_string(), "client state".to_string()),
+                ("iss".to_string(), "https://test_public_url".to_string()),
             ],
             unsupported.query_pairs().into_owned().collect::<Vec<_>>()
         );
@@ -3148,6 +3235,64 @@ mod tests {
                     .error
             );
         }
+    }
+
+    /// Optional authorization parameters that are sent without a value are read as omitted.
+    #[test]
+    fn empty_authorization_parameters_are_omitted() {
+        let query = serde_urlencoded::from_str::<super::AuthorizationQueryForm>(&format!(
+            "client_id={}&redirect_uri=https%3A%2F%2Fclient&response_type=code&state=&scope=&resource=",
+            TypedUuid::<OAuthClientId>::new_v4()
+        ))
+        .unwrap();
+
+        assert_eq!(
+            (Some("code"), None, None, None),
+            (
+                query.response_type.as_deref(),
+                query.state,
+                query.scope,
+                query.resource
+            )
+        );
+    }
+
+    /// A code exchange without a redirect URI is checked against the redirect URI of its login
+    /// attempt, and a code exchange that sends one is checked against the one it sent.
+    #[test]
+    fn exchanges_may_omit_the_redirect_uri() {
+        let authorized = "https://client.example.com/callback";
+
+        assert_eq!(
+            authorized,
+            super::exchange_redirect_uri(None, Some(authorized)).unwrap()
+        );
+        assert_eq!(
+            "https://elsewhere.example.com",
+            super::exchange_redirect_uri(
+                Some("https://elsewhere.example.com".to_string()),
+                Some(authorized)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            OAuthErrorCode::InvalidGrant,
+            super::exchange_redirect_uri(None, None).unwrap_err().error
+        );
+    }
+
+    /// A code exchange with a redirect URI that is not registered to the client is refused as an
+    /// invalid grant.
+    #[test]
+    fn unregistered_redirect_uris_are_invalid_grants() {
+        assert_eq!(
+            OAuthErrorCode::InvalidGrant,
+            super::exchange_error(ClientAuthenticationError::UnknownRedirectUri).error
+        );
+        assert_eq!(
+            OAuthErrorCode::InvalidClient,
+            super::exchange_error(ClientAuthenticationError::InvalidSecret).error
+        );
     }
 
     /// Identity provider tokens are only issued along with API tokens.

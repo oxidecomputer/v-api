@@ -59,11 +59,21 @@ impl OAuthErrorCode {
     }
 }
 
+/// Check whether an error description may hold the character (RFC 6749 §5.2)
+fn is_description_character(character: char) -> bool {
+    matches!(character, '\x20'..='\x21' | '\x23'..='\x5b' | '\x5d'..='\x7e')
+}
+
 impl OAuthErrorResponse {
     pub fn new(error: OAuthErrorCode, error_description: Option<&str>) -> Self {
         Self {
             error,
-            error_description: error_description.map(|description| description.to_string()),
+            error_description: error_description.map(|description| {
+                description
+                    .chars()
+                    .filter(|character| is_description_character(*character))
+                    .collect()
+            }),
             error_uri: None,
             status: error.default_status(),
         }
@@ -241,6 +251,19 @@ mod tests {
     use serde_json::json;
 
     use super::{OAuthErrorCode, OAuthErrorResponse};
+
+    /// An error description only holds the characters that RFC 6749 §5.2 allows.
+    #[test]
+    fn descriptions_hold_only_allowed_characters() {
+        let error = OAuthErrorResponse::new(
+            OAuthErrorCode::InvalidRequest,
+            Some("Invalid \"café\" \\ value\n"),
+        );
+        assert_eq!(
+            Some("Invalid caf  value"),
+            error.error_description.as_deref()
+        );
+    }
 
     /// The response body is the bare RFC 6749 §5.2 object, without the status
     #[test]

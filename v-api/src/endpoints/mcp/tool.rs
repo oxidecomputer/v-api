@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use v_model::permissions::Caller;
 
+use super::protocol::JsonObject;
 use crate::context::ApiContext;
 
 /// A server context that serves MCP tools
@@ -31,8 +32,8 @@ where
 {
     /// Arguments that the tool is called with
     type Arguments: DeserializeOwned + JsonSchema + Send;
-    /// Value that a successful call produces. An output that serializes to a JSON object is
-    /// also sent to clients as structured content.
+    /// Value that a successful call produces. An output that serializes to a
+    /// JSON object is also sent to clients as structured content.
     type Output: Serialize + JsonSchema;
 
     /// Name that clients call the tool by
@@ -55,12 +56,27 @@ where
 #[error("{0}")]
 pub struct McpToolError(pub String);
 
+/// Error that prevents a tool from being served
+#[derive(Debug, Error)]
+pub enum McpToolServerError {
+    /// MCP clients call tools with a JSON object, so the arguments of every
+    /// tool must be one
+    #[error("The arguments of tool {0} are not a JSON object")]
+    ArgumentsNotAnObject(String),
+}
+
 /// Description of the Mcp tool server and what tools are available for a
 /// model to use
 pub struct McpToolServer<C> {
     name: String,
     version: String,
-    tools: BTreeMap<String, Box<dyn ServedTool<C>>>,
+    tools: BTreeMap<String, RegisteredTool<C>>,
+}
+
+/// A served tool along with the schema of its arguments
+struct RegisteredTool<C> {
+    input_schema: RootSchema,
+    tool: Box<dyn ServedTool<C>>,
 }
 
 impl<C> McpToolServer<C>
@@ -76,10 +92,21 @@ where
         }
     }
 
-    /// Make a tool available to mcp callers
-    pub fn tool(mut self, tool: impl McpTool<C> + 'static) -> Self {
-        self.tools.insert(tool.name().to_string(), Box::new(tool));
-        self
+    /// Make a tool available to mcp callers. A tool with the same name is replaced.
+    pub fn tool<T>(mut self, tool: T) -> Result<Self, McpToolServerError>
+    where
+        T: McpTool<C> + 'static,
+    {
+        let input_schema = object_schema::<T::Arguments>()
+            .ok_or_else(|| McpToolServerError::ArgumentsNotAnObject(tool.name().to_string()))?;
+        self.tools.insert(
+            tool.name().to_string(),
+            RegisteredTool {
+                input_schema,
+                tool: Box::new(tool),
+            },
+        );
+        Ok(self)
     }
 
     /// Get the name and version that identify the server to clients
@@ -92,12 +119,17 @@ where
 
     /// Get the definitions of the tools that the server serves
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition<'_>> {
-        self.tools.values().map(|tool| tool.definition()).collect()
+        self.tools
+            .values()
+            .map(|registered| registered.tool.definition(&registered.input_schema))
+            .collect()
     }
 
     /// Get a registered tool
     pub(crate) fn get(&self, name: &str) -> Option<&dyn ServedTool<C>> {
-        self.tools.get(name).map(|tool| tool.as_ref())
+        self.tools
+            .get(name)
+            .map(|registered| registered.tool.as_ref())
     }
 }
 
@@ -114,7 +146,7 @@ pub(crate) struct ServerInfo<'a> {
 pub(crate) struct ToolDefinition<'a> {
     name: &'a str,
     description: &'a str,
-    input_schema: RootSchema,
+    input_schema: &'a RootSchema,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<RootSchema>,
 }
@@ -128,8 +160,8 @@ pub(crate) enum ToolOutput {
     Structured(Box<RawValue>),
 }
 
-/// Get the schema of an output type when clients can receive the output as structured content
-fn output_schema<T>() -> Option<RootSchema>
+/// Get the schema of a type that serializes to a JSON object
+fn object_schema<T>() -> Option<RootSchema>
 where
     T: JsonSchema,
 {
@@ -145,14 +177,14 @@ where
     C: ApiContext,
 {
     /// Get the definition that clients discover the tool by
-    fn definition(&self) -> ToolDefinition<'_>;
+    fn definition<'a>(&'a self, input_schema: &'a RootSchema) -> ToolDefinition<'a>;
 
     /// Call the tool on behalf of the caller
     async fn call(
         &self,
         rqctx: &RequestContext<C>,
         caller: &Caller<C::AppPermissions>,
-        arguments: Option<Box<RawValue>>,
+        arguments: Option<JsonObject>,
     ) -> Result<ToolOutput, McpToolError>;
 }
 
@@ -162,12 +194,12 @@ where
     C: ApiContext,
     T: McpTool<C>,
 {
-    fn definition(&self) -> ToolDefinition<'_> {
+    fn definition<'a>(&'a self, input_schema: &'a RootSchema) -> ToolDefinition<'a> {
         ToolDefinition {
             name: self.name(),
             description: self.description(),
-            input_schema: schema_for!(T::Arguments),
-            output_schema: output_schema::<T::Output>(),
+            input_schema,
+            output_schema: object_schema::<T::Output>(),
         }
     }
 
@@ -175,14 +207,14 @@ where
         &self,
         rqctx: &RequestContext<C>,
         caller: &Caller<C::AppPermissions>,
-        arguments: Option<Box<RawValue>>,
+        arguments: Option<JsonObject>,
     ) -> Result<ToolOutput, McpToolError> {
-        let arguments = serde_json::from_str(arguments.as_deref().map_or("{}", RawValue::get))
+        let arguments = serde_json::from_str(arguments.as_ref().map_or("{}", JsonObject::get))
             .map_err(|err| McpToolError(format!("Invalid arguments: {err}")))?;
         let output = McpTool::call(self, rqctx, caller, arguments).await?;
         let json = serde_json::value::to_raw_value(&output)
             .map_err(|err| McpToolError(format!("Failed to serialize the tool output: {err}")))?;
-        Ok(match output_schema::<T::Output>() {
+        Ok(match object_schema::<T::Output>() {
             Some(_) => ToolOutput::Structured(json),
             None => ToolOutput::Text(json.get().to_string()),
         })

@@ -1081,6 +1081,7 @@ mod macros {
             #[endpoint {
                 method = POST,
                 path = "/mcp",
+                request_body_max_bytes = 4194304,
             }]
             pub async fn mcp(
                 rqctx: RequestContext<$context_type>,

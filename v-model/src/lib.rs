@@ -292,7 +292,7 @@ pub struct LoginAttempt {
 }
 
 impl LoginAttempt {
-    pub fn callback_url(&self) -> Result<Option<String>, url::ParseError> {
+    pub fn callback_url(&self, issuer: &str) -> Result<Option<String>, url::ParseError> {
         let redirect_uri = match &self.redirect_uri {
             Some(uri) => uri,
             None => return Ok(None),
@@ -309,6 +309,7 @@ impl LoginAttempt {
             } else if let Some(authz_code) = &self.authz_code {
                 pairs.append_pair("code", authz_code);
             }
+            pairs.append_pair("iss", issuer);
         }
 
         Ok(Some(url.to_string()))

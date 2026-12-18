@@ -214,15 +214,13 @@ where
         }
     }
 
-    /// Get the client that the redirect URI is registered to
-    pub async fn get_registered_client(
+    /// Get the client that is identifying itself
+    async fn get_identified_client(
         &self,
         caller: &Caller<T>,
         id: &TypedUuid<OAuthClientId>,
-        redirect_uri: &str,
     ) -> Result<OAuthClient, ClientAuthenticationError> {
-        let client = self
-            .get_oauth_client(caller, id)
+        self.get_oauth_client(caller, id)
             .await
             .map_err(|err| match err {
                 ResourceError::DoesNotExist => ClientAuthenticationError::UnknownClient,
@@ -233,13 +231,30 @@ where
                     tracing::error!(?err, "Failed to read a registered client");
                     ClientAuthenticationError::Restricted
                 }
-            })?;
+            })
+    }
 
-        if client.is_redirect_uri_valid(redirect_uri) {
-            Ok(client)
-        } else {
-            Err(ClientAuthenticationError::UnknownRedirectUri)
-        }
+    /// Get the client that the optional redirect URI is registered to
+    pub async fn get_registered_client(
+        &self,
+        caller: &Caller<T>,
+        id: &TypedUuid<OAuthClientId>,
+        redirect_uri: Option<&str>,
+    ) -> Result<OAuthClient, ClientAuthenticationError> {
+        let client = self.get_identified_client(caller, id).await?;
+        let registered = match (redirect_uri, client.redirect_uris.as_slice()) {
+            (Some(redirect_uri), _) => client.is_redirect_uri_valid(redirect_uri),
+            // If a specific redirect uri was not asked for and there is exactly
+            // one, then we can return the client as is.
+            (None, [_]) => true,
+            // If the client does not have any redirect uris, or has multiple,
+            // then this is a failed lookup and we will not return a client.
+            (None, [] | [_, _, ..]) => false,
+        };
+
+        registered
+            .then_some(client)
+            .ok_or(ClientAuthenticationError::UnknownRedirectUri)
     }
 
     /// Authenticate a client that the redirect URI is registered to by one of its secrets
@@ -254,17 +269,24 @@ where
     where
         V: Verify,
     {
-        let client = self.get_registered_client(caller, id, redirect_uri).await?;
+        let client = self.get_identified_client(caller, id).await?;
         let secret = RawKey::decode::<KEY_SECRET_LEN>(secret.expose_secret()).map_err(|err| {
             tracing::warn!(?err, "Failed to parse OAuth client secret");
             ClientAuthenticationError::MalformedSecret
         })?;
 
-        if client.is_secret_valid(&secret, verifier) {
-            tracing::debug!(client_id = ?client.id, "Authenticated client by secret");
-            Ok(client)
-        } else {
-            Err(ClientAuthenticationError::InvalidSecret)
+        // The secret is verified before the redirect URI so that a caller who cannot
+        // authenticate learns nothing about the URIs that are registered to the client.
+        match (
+            client.is_secret_valid(&secret, verifier),
+            client.is_redirect_uri_valid(redirect_uri),
+        ) {
+            (false, _) => Err(ClientAuthenticationError::InvalidSecret),
+            (true, false) => Err(ClientAuthenticationError::UnknownRedirectUri),
+            (true, true) => {
+                tracing::debug!(client_id = ?client.id, "Authenticated client by secret");
+                Ok(client)
+            }
         }
     }
 

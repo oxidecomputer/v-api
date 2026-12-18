@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use url::Url;
+
 /// The resource (RFC 8707) that an access token is issued for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audience {
@@ -22,15 +24,21 @@ impl Audience {
         }
     }
 
-    /// Get the audience that a resource URI identifies. An absent resource is the REST API.
+    /// Get the audience that a resource URI identifies. An absent resource is
+    /// assumed to be the REST API.
     pub fn for_resource(public_url: &str, resource: Option<&str>) -> Option<Self> {
-        match resource {
+        match resource.map(Url::parse) {
             None => Some(Self::Api),
-            Some(resource) if resource == Self::Api.uri(public_url) => Some(Self::Api),
+            Some(Ok(resource)) if Self::Api.identifies(public_url, &resource) => Some(Self::Api),
             #[cfg(feature = "mcp")]
-            Some(resource) if resource == Self::Mcp.uri(public_url) => Some(Self::Mcp),
+            Some(Ok(resource)) if Self::Mcp.identifies(public_url, &resource) => Some(Self::Mcp),
             Some(_) => None,
         }
+    }
+
+    /// Check whether the resource URI identifies the audience
+    fn identifies(&self, public_url: &str, resource: &Url) -> bool {
+        Url::parse(&self.uri(public_url)).is_ok_and(|uri| &uri == resource)
     }
 }
 
@@ -38,8 +46,8 @@ impl Audience {
 mod tests {
     use super::Audience;
 
-    /// Each audience is identified by its own resource URI, and an absent resource is the REST
-    /// API.
+    /// Each audience is identified by its own resource URI, and an absent
+    /// resource is the REST API.
     #[test]
     fn resources_identify_their_audience() {
         let public_url = "https://api.example.com";
@@ -57,9 +65,18 @@ mod tests {
             Some(Audience::Mcp),
             Audience::for_resource(public_url, Some("https://api.example.com/mcp"))
         );
+        #[cfg(feature = "mcp")]
+        assert_eq!(
+            Some(Audience::Mcp),
+            Audience::for_resource(public_url, Some("HTTPS://API.EXAMPLE.COM/mcp"))
+        );
         assert_eq!(
             None,
             Audience::for_resource(public_url, Some("https://elsewhere.example.com/mcp"))
+        );
+        assert_eq!(
+            None,
+            Audience::for_resource(public_url, Some("https://api.example.com/MCP"))
         );
     }
 }

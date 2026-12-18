@@ -3,16 +3,16 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use dropshot::{
-    Body, HttpError, HttpResponseOk, HttpResponseTemporaryRedirect, RequestContext, UntypedBody,
+    Body, ErrorStatusCode, HttpError, HttpResponseOk, HttpResponseTemporaryRedirect,
+    RequestContext, UntypedBody,
 };
 use http::{
-    HeaderMap, Response, StatusCode,
-    header::{ORIGIN, WWW_AUTHENTICATE},
+    HeaderMap, Response,
+    header::{AUTHORIZATION, ORIGIN, WWW_AUTHENTICATE},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
-use url::Url;
 use v_model::permissions::PermissionStorage;
 
 use crate::{
@@ -21,7 +21,6 @@ use crate::{
     endpoints::login::oauth::{
         OAuthProviderName,
         flow::{
-            DEVICE_CODE_GRANT_TYPE,
             code::{AuthorizationQuery, authz_code_redirect},
             error::OAuthErrorResponse,
         },
@@ -30,7 +29,8 @@ use crate::{
     util::response::{forbidden, not_found, to_internal_error},
 };
 
-pub use self::tool::{McpTool, McpToolContext, McpToolError, McpToolServer};
+use self::protocol::Message;
+pub use self::tool::{McpTool, McpToolContext, McpToolError, McpToolServer, McpToolServerError};
 
 mod protocol;
 mod tool;
@@ -38,33 +38,34 @@ mod tool;
 /// The HTTP response of the MCP endpoint
 pub type McpResponse = Response<Body>;
 
-/// The metadata of the OAuth authorization server as defined by RFC 8414. It describes the
-/// endpoints that are shared by every login provider.
+/// The metadata of the OAuth authorization server as defined by RFC 8414. It
+/// describes the endpoints that are shared by every login provider.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct AuthorizationServerMetadata {
     issuer: String,
     authorization_endpoint: String,
     jwks_uri: String,
     token_endpoint: String,
+    scopes_supported: Vec<String>,
     response_types_supported: Vec<String>,
+    response_modes_supported: Vec<String>,
     grant_types_supported: Vec<String>,
     code_challenge_methods_supported: Vec<String>,
     token_endpoint_auth_methods_supported: Vec<String>,
+    authorization_response_iss_parameter_supported: bool,
 }
 
 impl AuthorizationServerMetadata {
-    fn new(issuer: &str) -> Self {
+    fn new(issuer: &str, scopes: &[String]) -> Self {
         Self {
             issuer: issuer.to_string(),
             authorization_endpoint: format!("{issuer}/oauth/authorize"),
             jwks_uri: format!("{issuer}/.well-known/jwks.json"),
             token_endpoint: format!("{issuer}/oauth/token"),
+            scopes_supported: scopes.to_vec(),
             response_types_supported: vec!["code".to_string()],
-            grant_types_supported: vec![
-                "authorization_code".to_string(),
-                "client_credentials".to_string(),
-                DEVICE_CODE_GRANT_TYPE.to_string(),
-            ],
+            response_modes_supported: vec!["query".to_string()],
+            grant_types_supported: vec!["authorization_code".to_string()],
             code_challenge_methods_supported: vec!["S256".to_string()],
             // A public client is the PKCE client that a provider is configured with, and it
             // authenticates with no secret
@@ -73,6 +74,7 @@ impl AuthorizationServerMetadata {
                 "client_secret_post".to_string(),
                 "none".to_string(),
             ],
+            authorization_response_iss_parameter_supported: true,
         }
     }
 }
@@ -90,8 +92,12 @@ where
     T: VAppPermission + PermissionStorage,
 {
     let ctx = rqctx.v_ctx();
-    mcp_provider(ctx.mcp_provider())
-        .map(|_| HttpResponseOk(AuthorizationServerMetadata::new(ctx.public_url())))
+    mcp_provider(ctx.mcp_provider()).map(|_| {
+        HttpResponseOk(AuthorizationServerMetadata::new(
+            ctx.public_url(),
+            ctx.mcp_scopes(),
+        ))
+    })
 }
 
 /// Start an authorization code login through the MCP provider
@@ -134,17 +140,49 @@ impl ProtectedResourceMetadata {
         format!("{public_url}/.well-known/oauth-protected-resource/mcp")
     }
 
-    /// Get the challenge that tells a client how to obtain a token for the resource (RFC 9728
-    /// §5.1)
-    fn challenge(&self, public_url: &str) -> String {
-        match self.scopes_supported.is_empty() {
-            true => format!(r#"Bearer resource_metadata="{}""#, Self::url(public_url)),
-            false => format!(
-                r#"Bearer resource_metadata="{}", scope="{}""#,
-                Self::url(public_url),
-                self.scopes_supported.join(" ")
-            ),
+    /// Challenge a caller that could not be authenticated to obtain a token for the resource.
+    /// Errors other than a failure to authenticate are returned unchanged.
+    fn challenge_unauthenticated(
+        &self,
+        public_url: &str,
+        headers: &HeaderMap,
+        error: HttpError,
+    ) -> HttpError {
+        let unauthenticated = error.status_code == ErrorStatusCode::UNAUTHORIZED;
+        let presented_token = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"));
+
+        match unauthenticated {
+            true => error
+                .with_header(
+                    WWW_AUTHENTICATE,
+                    self.challenge(public_url, presented_token),
+                )
+                .unwrap_or_else(to_internal_error),
+            false => error,
         }
+    }
+
+    /// Get the challenge that tells a client how to obtain a token for the resource (RFC 9728
+    /// §5.1). A request that presented a bearer token is told that its token is invalid (RFC 6750 §3.1).
+    fn challenge(&self, public_url: &str, presented_token: bool) -> String {
+        let parameters = [
+            presented_token.then(|| r#"error="invalid_token""#.to_string()),
+            Some(format!(r#"resource_metadata="{}""#, Self::url(public_url))),
+            (!self.scopes_supported.is_empty())
+                .then(|| format!(r#"scope="{}""#, self.scopes_supported.join(" "))),
+        ];
+        format!(
+            "Bearer {}",
+            parameters
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 }
 
@@ -172,27 +210,21 @@ where
 {
     let ctx = rqctx.v_ctx();
     let metadata = mcp_provider(ctx.mcp_provider()).map(|_| ProtectedResourceMetadata::new(ctx))?;
+    let headers = rqctx.request.headers();
 
-    match same_origin(ctx.public_url(), rqctx.request.headers()) {
-        true => match ctx.get_caller(rqctx).await.map_err(HttpError::from) {
-            Ok(caller) => protocol::reply(rqctx, &caller, body.as_bytes()).await,
-            Err(err) if err.status_code.as_u16() == StatusCode::UNAUTHORIZED => Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .header(WWW_AUTHENTICATE, metadata.challenge(ctx.public_url()))
-                .body(Body::empty())
-                .map_err(to_internal_error),
-            Err(err) => Err(err),
-        },
-        false => Err(forbidden()),
-    }
-}
+    // We do not allow browsers acting as MCP clients. Every request that
+    // carries an Origin header is refused. This also protects local
+    // deployments from DNS rebinding (2025-11-25 Transports §Security Warning).
+    let caller = match headers.get(ORIGIN) {
+        Some(_) => Err(forbidden()),
+        None => ctx.get_caller(rqctx).await.map_err(|error| {
+            metadata.challenge_unauthenticated(ctx.public_url(), headers, HttpError::from(error))
+        }),
+    }?;
 
-/// Check whether a request was sent from the origin of the service or from outside a browser
-fn same_origin(public_url: &str, headers: &HeaderMap) -> bool {
-    match headers.get(ORIGIN) {
-        Some(origin) => Url::parse(public_url)
-            .is_ok_and(|url| origin.as_bytes() == url.origin().ascii_serialization().as_bytes()),
-        None => true,
+    match Message::read(headers, body.as_bytes()) {
+        Ok(message) => message.answer(rqctx, &caller).await.into_response(),
+        Err(rejection) => rejection.into_response(),
     }
 }
 
@@ -206,7 +238,7 @@ mod tests {
         ApiDescription, ConfigDropshot, HttpError, HttpServer, RequestContext, ServerBuilder,
         UntypedBody,
     };
-    use http::header::{ORIGIN, WWW_AUTHENTICATE};
+    use http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, WWW_AUTHENTICATE};
     use newtype_uuid::TypedUuid;
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
@@ -220,7 +252,7 @@ mod tests {
 
     use super::{
         AuthorizationServerMetadata, McpResponse, McpTool, McpToolContext, McpToolError,
-        McpToolServer, ProtectedResourceMetadata, mcp_op, mcp_provider,
+        McpToolServer, McpToolServerError, ProtectedResourceMetadata, mcp_op, mcp_provider,
     };
     use crate::{
         authn::{audience::Audience, jwt::UserClaims},
@@ -236,7 +268,8 @@ mod tests {
     /// The metadata uses the field names of RFC 8414 and places every endpoint under the issuer.
     #[test]
     fn authorization_server_metadata_describes_shared_endpoints() {
-        let metadata = AuthorizationServerMetadata::new("https://api.example.com");
+        let metadata =
+            AuthorizationServerMetadata::new("https://api.example.com", &["read".to_string()]);
 
         assert_eq!(
             serde_json::to_value(metadata).unwrap(),
@@ -245,18 +278,17 @@ mod tests {
                 "authorization_endpoint": "https://api.example.com/oauth/authorize",
                 "jwks_uri": "https://api.example.com/.well-known/jwks.json",
                 "token_endpoint": "https://api.example.com/oauth/token",
+                "scopes_supported": ["read"],
                 "response_types_supported": ["code"],
-                "grant_types_supported": [
-                    "authorization_code",
-                    "client_credentials",
-                    "urn:ietf:params:oauth:grant-type:device_code",
-                ],
+                "response_modes_supported": ["query"],
+                "grant_types_supported": ["authorization_code"],
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": [
                     "client_secret_basic",
                     "client_secret_post",
                     "none",
                 ],
+                "authorization_response_iss_parameter_supported": true,
             })
         );
     }
@@ -352,6 +384,46 @@ mod tests {
         }
     }
 
+    struct Shout;
+
+    #[async_trait]
+    impl McpTool<TestContext> for Shout {
+        type Arguments = String;
+        type Output = String;
+
+        fn name(&self) -> &str {
+            "shout"
+        }
+
+        fn description(&self) -> &str {
+            "Shout the message"
+        }
+
+        async fn call(
+            &self,
+            _rqctx: &RequestContext<TestContext>,
+            _caller: &Caller<VPermission>,
+            arguments: String,
+        ) -> Result<String, McpToolError> {
+            Ok(arguments.to_uppercase())
+        }
+    }
+
+    /// A tool is only served when its arguments are a JSON object, because clients call tools
+    /// with an object.
+    #[test]
+    fn tool_arguments_must_be_objects() {
+        assert!(matches!(
+            McpToolServer::<TestContext>::new("test", "1.0.0").tool(Shout),
+            Err(McpToolServerError::ArgumentsNotAnObject(name)) if name == "shout"
+        ));
+        assert!(
+            McpToolServer::<TestContext>::new("test", "1.0.0")
+                .tool(Echo)
+                .is_ok()
+        );
+    }
+
     #[dropshot::endpoint { method = POST, path = "/mcp" }]
     async fn mcp(
         rqctx: RequestContext<TestContext>,
@@ -436,7 +508,11 @@ mod tests {
             api,
             TestContext {
                 v,
-                mcp: McpToolServer::new("test", "1.0.0").tool(Echo).tool(Measure),
+                mcp: McpToolServer::new("test", "1.0.0")
+                    .tool(Echo)
+                    .unwrap()
+                    .tool(Measure)
+                    .unwrap(),
             },
             slog::Logger::root(slog::Discard, slog::o!()),
         )
@@ -459,25 +535,34 @@ mod tests {
         let client = reqwest::Client::new();
         let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
 
-        for token in [None, Some(api_token.as_str())] {
+        let metadata = r#"resource_metadata="https://test_public_url/.well-known/oauth-protected-resource/mcp", scope="read""#;
+        for (token, challenge) in [
+            (None, format!("Bearer {metadata}")),
+            (
+                Some(format!("Bearer {api_token}")),
+                format!(r#"Bearer error="invalid_token", {metadata}"#),
+            ),
+            (
+                Some("Basic dXNlcjpwYXNz".to_string()),
+                format!("Bearer {metadata}"),
+            ),
+        ] {
             let request = client.post(&url).json(&ping);
             let response = match token {
-                Some(token) => request.bearer_auth(token),
+                Some(authorization) => request.header(AUTHORIZATION, authorization),
                 None => request,
             }
             .send()
             .await
             .unwrap();
             assert_eq!(401, response.status().as_u16());
-            assert_eq!(
-                r#"Bearer resource_metadata="https://test_public_url/.well-known/oauth-protected-resource/mcp", scope="read""#,
-                response.headers()[WWW_AUTHENTICATE]
-            );
+            assert_eq!(challenge, response.headers()[WWW_AUTHENTICATE]);
         }
 
         let response = client
             .post(&url)
             .bearer_auth(&mcp_token)
+            .header("MCP-Protocol-Version", "2025-11-25")
             .json(&ping)
             .send()
             .await
@@ -488,15 +573,21 @@ mod tests {
             response.json::<Value>().await.unwrap()
         );
 
-        let response = client
-            .post(&url)
-            .bearer_auth(&mcp_token)
-            .header(ORIGIN, "https://elsewhere.example")
-            .json(&ping)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(403, response.status().as_u16());
+        // Browsers are refused whatever origin they send, including the origin of the service
+        for origin in [
+            "https://elsewhere.example".to_string(),
+            format!("http://{}", server.local_addr()),
+        ] {
+            let response = client
+                .post(&url)
+                .bearer_auth(&mcp_token)
+                .header(ORIGIN, &origin)
+                .json(&ping)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(403, response.status().as_u16(), "{origin}");
+        }
 
         server.close().await.unwrap();
     }
@@ -524,7 +615,7 @@ mod tests {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": { "protocolVersion": "2025-06-18", "capabilities": {} },
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0.0" } },
         }))
         .await;
         assert_eq!(200, status);
@@ -545,6 +636,29 @@ mod tests {
         assert_eq!((202, None), (status, body));
 
         let (_, tools) = send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).await;
+
+        // A handshake client may carry its version in _meta as long as the header agrees
+        let (status, listed) = send(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-06-18" } },
+        }))
+        .await;
+        assert_eq!(200, status);
+        assert!(listed.unwrap()["result"]["tools"].is_array());
+
+        let (status, mismatched) = send(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/list",
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2025-11-25" } },
+        }))
+        .await;
+        assert_eq!(
+            (400, json!(-32020)),
+            (status, mismatched.unwrap()["error"]["code"].clone())
+        );
         let tools = tools.unwrap()["result"]["tools"].clone();
         assert_eq!(
             (json!("echo"), None),
@@ -625,6 +739,13 @@ mod tests {
             json!(["2026-07-28"]),
             discovered["result"]["supportedVersions"]
         );
+        assert_eq!(
+            (json!(0), json!("public")),
+            (
+                discovered["result"]["ttlMs"].clone(),
+                discovered["result"]["cacheScope"].clone()
+            )
+        );
 
         let call = json!({ "_meta": meta, "name": "echo", "arguments": { "message": "hello" } });
         let (status, called) = send("tools/call", Some("echo"), call.clone()).await;
@@ -658,6 +779,37 @@ mod tests {
             (status, unknown["error"]["code"].clone())
         );
 
+        // Arguments that are not an object break the tools/call schema, so they are a protocol
+        // error rather than a tool error
+        for arguments in [json!("hello"), json!(["hello"]), Value::Null] {
+            let (status, malformed) = send(
+                "tools/call",
+                Some("echo"),
+                json!({ "_meta": meta, "name": "echo", "arguments": arguments }),
+            )
+            .await;
+            assert_eq!(
+                (400, json!(-32602)),
+                (status, malformed["error"]["code"].clone()),
+                "{arguments}"
+            );
+        }
+
+        // A known version that differs from the header is a mismatch rather than unsupported
+        let (status, mismatched) = send(
+            "tools/list",
+            None,
+            json!({ "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            } }),
+        )
+        .await;
+        assert_eq!(
+            (400, json!(-32020)),
+            (status, mismatched["error"]["code"].clone())
+        );
+
         let (status, unsupported) = send(
             "tools/list",
             None,
@@ -674,7 +826,7 @@ mod tests {
                         "code": -32022,
                         "message": "Unsupported protocol version",
                         "data": {
-                            "supported": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
+                            "supported": ["2026-07-28", "2025-11-25", "2025-06-18"],
                             "requested": "1900-01-01",
                         },
                     },
@@ -682,6 +834,144 @@ mod tests {
             ),
             (status, unsupported)
         );
+
+        server.close().await.unwrap();
+    }
+
+    /// Messages that are not valid JSON-RPC requests are rejected with the id of the request
+    /// whenever the id can be read.
+    #[tokio::test]
+    async fn malformed_messages_are_rejected() {
+        let (server, mcp_token, _) = start_server().await;
+        let url = format!("http://{}/mcp", server.local_addr());
+        let client = reqwest::Client::new();
+        let send = async |version: Option<&str>, body: &str| {
+            let request = client
+                .post(&url)
+                .bearer_auth(&mcp_token)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.to_string());
+            let response = match version {
+                Some(version) => request.header("MCP-Protocol-Version", version),
+                None => request,
+            }
+            .send()
+            .await
+            .unwrap();
+            let status = response.status().as_u16();
+            let body = response.json::<Value>().await.unwrap();
+            (
+                status,
+                body.get("id").cloned(),
+                body["error"]["code"].clone(),
+            )
+        };
+
+        assert_eq!((400, None, json!(-32700)), send(None, "{").await);
+        assert_eq!(
+            (400, None, json!(-32600)),
+            send(None, r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#).await
+        );
+        assert_eq!(
+            (400, None, json!(-32600)),
+            send(None, r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#).await
+        );
+        assert_eq!(
+            (400, Some(json!(7)), json!(-32600)),
+            send(None, r#"{"jsonrpc":"2.0","id":7}"#).await
+        );
+        assert_eq!(
+            (400, Some(json!(9)), json!(-32600)),
+            send(None, r#"{"jsonrpc":"1.0","id":9,"method":"tools/list"}"#).await
+        );
+        assert_eq!((400, None, json!(-32600)), send(None, "{}").await);
+        for params in ["5", "null", "[]"] {
+            assert_eq!(
+                (400, Some(json!(11)), json!(-32600)),
+                send(
+                    Some("2025-11-25"),
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{params}}}"#
+                    )
+                )
+                .await,
+                "{params}"
+            );
+        }
+        assert_eq!(
+            (400, None, json!(-32022)),
+            send(
+                Some("1900-01-01"),
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            )
+            .await
+        );
+        assert_eq!(
+            (400, Some(json!(10)), json!(-32020)),
+            send(None, r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#).await
+        );
+        assert_eq!(
+            (400, None, json!(-32600)),
+            send(None, r#"{"jsonrpc":"2.0","result":{}}"#).await
+        );
+        assert_eq!(
+            (400, Some(json!(8)), json!(-32602)),
+            send(
+                Some("2026-07-28"),
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#
+            )
+            .await
+        );
+
+        server.close().await.unwrap();
+    }
+
+    /// A client that asks for a revision without a handshake that the server no longer speaks is
+    /// offered the latest handshake revision.
+    #[tokio::test]
+    async fn handshakes_negotiate_a_supported_version() {
+        let (server, mcp_token, _) = start_server().await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/mcp", server.local_addr()))
+            .bearer_auth(&mcp_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0.0" } },
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            "2025-11-25",
+            response.json::<Value>().await.unwrap()["result"]["protocolVersion"]
+        );
+
+        // The protocol version, capabilities and client info of an initialize request are
+        // required
+        for params in [
+            json!({ "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0.0" } }),
+            json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "test", "version": "1.0.0" } }),
+            json!({ "protocolVersion": "2025-11-25", "capabilities": {} }),
+            json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test" } }),
+        ] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{}/mcp", server.local_addr()))
+                .bearer_auth(&mcp_token)
+                .json(
+                    &json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": params }),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                json!(-32602),
+                response.json::<Value>().await.unwrap()["error"]["code"],
+                "{params}"
+            );
+        }
 
         server.close().await.unwrap();
     }

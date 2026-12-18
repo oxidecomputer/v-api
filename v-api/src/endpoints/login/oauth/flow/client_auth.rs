@@ -5,10 +5,10 @@
 use async_trait::async_trait;
 use dropshot::{
     ApiEndpointBodyContentType, Body, ExclusiveExtractor, ExtractorMetadata, HttpError,
-    RequestContext, ServerContext, SharedExtractor, TypedBody,
+    RequestContext, ServerContext, TypedBody,
 };
-use dropshot_authorization_header::basic::BasicAuth;
-use http::header::AUTHORIZATION;
+use dropshot_authorization_header::basic::basic_from_headers;
+use http::{HeaderMap, header::AUTHORIZATION};
 use newtype_uuid::{GenericUuid, TypedUuid};
 use schemars::JsonSchema;
 use secrecy::SecretString;
@@ -16,7 +16,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
 use v_model::OAuthClientId;
 
-use super::error::OAuthErrorResponse;
+use super::error::{OAuthErrorCode, OAuthErrorResponse};
 use crate::{
     authn::client_assertion::JWT_BEARER_ASSERTION_TYPE, response::bad_request,
     secrets::OpenApiSecretString,
@@ -131,27 +131,144 @@ impl ClientAssertion {
 }
 
 /// A request body that is split into its client credentials and the remaining
-/// body field
+/// body fields
 #[derive(Deserialize, JsonSchema)]
 struct ClientCredentialsForm<B> {
-    client_id: Option<TypedUuid<OAuthClientId>>,
-    client_secret: Option<OpenApiSecretString>,
-    client_assertion_type: Option<String>,
-    client_assertion: Option<String>,
+    #[serde(flatten)]
+    credentials: ClientCredentialFields,
     #[serde(flatten)]
     body: B,
 }
 
-/// Decode a request form into the client id and the rest of the body
-#[cfg(test)]
-pub(crate) fn decode_form<B>(
-    form: &str,
-) -> Result<(Option<TypedUuid<OAuthClientId>>, B), serde_urlencoded::de::Error>
-where
-    B: DeserializeOwned,
-{
-    serde_urlencoded::from_str::<ClientCredentialsForm<B>>(form)
-        .map(|form| (form.client_id, form.body))
+/// The client credential fields of a request body (RFC 6749 §2.3.1, RFC 7523 §2.2)
+#[derive(Deserialize, JsonSchema)]
+struct ClientCredentialFields {
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    client_id: Option<TypedUuid<OAuthClientId>>,
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    client_secret: Option<OpenApiSecretString>,
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    client_assertion_type: Option<String>,
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    client_assertion: Option<String>,
+}
+
+impl ClientCredentialFields {
+    /// Get the credentials that a client sent in the body of a request
+    fn credentials(self) -> Result<Option<ClientCredentials>, OAuthErrorResponse> {
+        match (
+            self.client_id,
+            self.client_secret,
+            self.client_assertion_type.as_deref(),
+            self.client_assertion,
+        ) {
+            (None, None, None, None) => Ok(None),
+            (Some(client_id), None, None, None) => {
+                Ok(Some(ClientCredentials::Public(PublicClient { client_id })))
+            }
+            (Some(client_id), Some(secret), None, None) => {
+                Ok(Some(ClientCredentials::Secret(ClientSecret {
+                    client_id,
+                    secret: secret.0,
+                    source: SecretSource::Body,
+                })))
+            }
+            (None, Some(_), None, None) => Err(bad_request("Missing client_id").into()),
+            (client_id, None, Some(JWT_BEARER_ASSERTION_TYPE), Some(assertion)) => {
+                Ok(Some(ClientCredentials::Assertion(ClientAssertion {
+                    client_id,
+                    assertion,
+                })))
+            }
+            (_, None, Some(JWT_BEARER_ASSERTION_TYPE), None) => {
+                Err(bad_request("Missing client_assertion").into())
+            }
+            (_, None, Some(_), _) | (_, None, None, Some(_)) => Err(bad_request(
+                "client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            )
+            .into()),
+            (_, Some(_), Some(_), _) | (_, Some(_), None, Some(_)) => Err(bad_request(
+                "Cannot provide a client assertion with other client credentials",
+            )
+            .into()),
+        }
+    }
+}
+
+impl ClientSecret {
+    /// Get the client secret that a client sent in the basic Authorization
+    /// header of a request (RFC 6749 §2.3.1)
+    fn from_authorization_header(headers: &HeaderMap) -> Result<Option<Self>, OAuthErrorResponse> {
+        let basic = basic_from_headers(headers);
+
+        match (
+            basic.username(),
+            basic.password(),
+            headers.contains_key(AUTHORIZATION),
+        ) {
+            (None, None, false) => Ok(None),
+            (Some(client_id), Some(secret), _) => Ok(Some(Self {
+                client_id: Uuid::parse_str(client_id)
+                    .map(TypedUuid::from_untyped_uuid)
+                    .map_err(|_| {
+                        OAuthErrorResponse::from(bad_request(
+                            "Malformed client id in the Authorization header",
+                        ))
+                    })?,
+                secret: SecretString::from(secret.as_str()),
+                source: SecretSource::AuthorizationHeader,
+            })),
+            (None, None, true) | (Some(_), None, _) | (None, Some(_), _) => {
+                Err(OAuthErrorResponse::new(
+                    OAuthErrorCode::InvalidClient,
+                    Some("The Authorization header must hold basic client credentials"),
+                )
+                .for_secret_from(SecretSource::AuthorizationHeader))
+            }
+        }
+    }
+}
+
+impl ClientCredentials {
+    /// Read the credentials that a client sent in the Authorization header and
+    /// the body of a request. A client presents its credentials in only one of
+    /// them, but a client that uses the Authorization header may also name
+    /// itself in the body (RFC 6749 §3.2.1).
+    fn read(
+        headers: &HeaderMap,
+        fields: ClientCredentialFields,
+    ) -> Result<Option<Self>, OAuthErrorResponse> {
+        let header = ClientSecret::from_authorization_header(headers)?;
+        let body = fields.credentials()?;
+
+        match (header, body) {
+            (None, body) => Ok(body),
+            (Some(secret), None) => Ok(Some(Self::Secret(secret))),
+            (Some(secret), Some(Self::Public(client))) if client.client_id == secret.client_id => {
+                Ok(Some(Self::Secret(secret)))
+            }
+            (Some(_), Some(Self::Public(_))) => Err(bad_request(
+                "The client_id parameter does not match the basic auth credentials",
+            )
+            .into()),
+            (Some(_), Some(Self::Secret(_))) => {
+                Err(bad_request("Cannot provide both basic auth and client credentials").into())
+            }
+            (Some(_), Some(Self::Assertion(_))) => Err(bad_request(
+                "Cannot provide a client assertion with other client credentials",
+            )
+            .into()),
+        }
+    }
+
+    /// Refuse the credentials for a grant that does not accept them
+    pub(crate) fn refuse(&self, description: &str) -> OAuthErrorResponse {
+        let error = OAuthErrorResponse::new(OAuthErrorCode::InvalidClient, Some(description));
+        match self {
+            Self::Secret(secret) => error.for_secret_from(secret.source()),
+            Self::Public(_) | Self::Assertion(_) => error,
+        }
+    }
 }
 
 #[async_trait]
@@ -165,17 +282,10 @@ where
         rqctx: &RequestContext<Context>,
         request: hyper::Request<Body>,
     ) -> Result<Self, HttpError> {
-        let auth = <BasicAuth as SharedExtractor>::from_request(rqctx).await?;
-        let basic = basic_credentials(
-            auth.username().map(String::as_str),
-            auth.password().map(String::as_str),
-            rqctx.request.headers().contains_key(AUTHORIZATION),
-        )?;
         let form = TypedBody::<ClientCredentialsForm<B>>::from_request(rqctx, request)
             .await?
             .into_inner();
-        let assertion = assertion(form.client_assertion_type, form.client_assertion)?;
-        let credentials = credentials(basic, form.client_id, form.client_secret, assertion)?;
+        let credentials = ClientCredentials::read(rqctx.request.headers(), form.credentials)?;
 
         Ok(Self {
             credentials: C::try_from(credentials).map_err(OAuthErrorResponse::from)?,
@@ -188,86 +298,16 @@ where
     }
 }
 
-/// Read the client id and secret of a basic Authorization header (RFC 6749 §2.3.1)
-fn basic_credentials(
-    username: Option<&str>,
-    password: Option<&str>,
-    has_authorization_header: bool,
-) -> Result<Option<(TypedUuid<OAuthClientId>, SecretString)>, OAuthErrorResponse> {
-    match (username, password, has_authorization_header) {
-        (Some(client_id), Some(secret), _) => Ok(Some((
-            Uuid::parse_str(client_id)
-                .map(TypedUuid::from_untyped_uuid)
-                .map_err(|_| bad_request("Malformed client ID presented to code exchange"))?,
-            SecretString::from(secret),
-        ))),
-        (None, None, false) => Ok(None),
-        (None, None, true) => {
-            Err(bad_request("The Authorization header must hold basic client credentials").into())
-        }
-        _ => Err(bad_request("Malformed credentials presented to code exchange").into()),
-    }
-}
-
-/// Read the JWT client assertion of a request (RFC 7523 §2.2)
-fn assertion(
-    assertion_type: Option<String>,
-    assertion: Option<String>,
-) -> Result<Option<String>, OAuthErrorResponse> {
-    match (assertion_type.as_deref(), assertion) {
-        (None, None) => Ok(None),
-        (Some(JWT_BEARER_ASSERTION_TYPE), Some(assertion)) => Ok(Some(assertion)),
-        (Some(JWT_BEARER_ASSERTION_TYPE), None) => {
-            Err(bad_request("Missing client_assertion").into())
-        }
-        _ => Err(bad_request(
-            "client_assertion_type must be urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-        )
-        .into()),
-    }
-}
-
-/// Given all of the credentials found in a request, evaluate their correctness
-fn credentials(
-    basic: Option<(TypedUuid<OAuthClientId>, SecretString)>,
-    client_id: Option<TypedUuid<OAuthClientId>>,
-    client_secret: Option<OpenApiSecretString>,
-    assertion: Option<String>,
-) -> Result<Option<ClientCredentials>, OAuthErrorResponse> {
-    match (basic, client_id, client_secret, assertion) {
-        (Some(_), _, _, Some(_)) | (_, _, Some(_), Some(_)) => Err(bad_request(
-            "Cannot provide a client assertion with other client credentials",
-        )
-        .into()),
-        (None, client_id, None, Some(assertion)) => {
-            Ok(Some(ClientCredentials::Assertion(ClientAssertion {
-                client_id,
-                assertion,
-            })))
-        }
-        (Some(_), Some(_), _, None) | (Some(_), _, Some(_), None) => {
-            Err(bad_request("Cannot provide both basic auth and client credentials").into())
-        }
-        (Some((client_id, secret)), None, None, None) => {
-            Ok(Some(ClientCredentials::Secret(ClientSecret {
-                client_id,
-                secret,
-                source: SecretSource::AuthorizationHeader,
-            })))
-        }
-        (None, Some(client_id), Some(secret), None) => {
-            Ok(Some(ClientCredentials::Secret(ClientSecret {
-                client_id,
-                secret: secret.0,
-                source: SecretSource::Body,
-            })))
-        }
-        (None, Some(client_id), None, None) => {
-            Ok(Some(ClientCredentials::Public(PublicClient { client_id })))
-        }
-        (None, None, Some(_), None) => Err(bad_request("Missing client credentials").into()),
-        (None, None, None, None) => Ok(None),
-    }
+/// Decode a request form into the client id and the rest of the body
+#[cfg(test)]
+pub(crate) fn decode_form<B>(
+    form: &str,
+) -> Result<(Option<TypedUuid<OAuthClientId>>, B), serde_urlencoded::de::Error>
+where
+    B: DeserializeOwned,
+{
+    serde_urlencoded::from_str::<ClientCredentialsForm<B>>(form)
+        .map(|form| (form.credentials.client_id, form.body))
 }
 
 #[cfg(test)]
@@ -283,9 +323,15 @@ pub(crate) mod tests {
         OAuthClient, OAuthClientRedirectUri, OAuthClientSecret, storage::MockOAuthClientStore,
     };
 
+    use dropshot::{ErrorStatusCode, HttpResponseError};
+
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    use http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+    use v_model::OAuthClientId;
+
     use super::{
-        ClientAssertion, ClientCredentials, ClientSecret, PublicClient, SecretSource, assertion,
-        basic_credentials, credentials,
+        ClientAssertion, ClientCredentialFields, ClientCredentials, ClientSecret, PublicClient,
+        SecretSource,
     };
     use crate::{
         authn::{
@@ -301,17 +347,50 @@ pub(crate) mod tests {
         secrets::OpenApiSecretString,
     };
 
+    /// The credential fields of a request body
+    fn fields(
+        client_id: Option<TypedUuid<OAuthClientId>>,
+        client_secret: Option<&str>,
+        client_assertion_type: Option<&str>,
+        client_assertion: Option<&str>,
+    ) -> ClientCredentialFields {
+        ClientCredentialFields {
+            client_id,
+            client_secret: client_secret
+                .map(|secret| OpenApiSecretString(SecretString::from(secret))),
+            client_assertion_type: client_assertion_type.map(str::to_string),
+            client_assertion: client_assertion.map(str::to_string),
+        }
+    }
+
+    /// Headers that hold an Authorization header with the value
+    fn authorization(value: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    /// Headers that hold basic credentials for the client
+    fn basic(client_id: &str, secret: &str) -> HeaderMap {
+        authorization(Some(&format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!("{client_id}:{secret}"))
+        )))
+    }
+
     /// A client presents its credentials either in a basic header or in the body, never in both
-    /// and never without its id.
+    /// and never without its id. A client that uses a basic header may repeat its id in the body.
     #[test]
     fn credentials_come_from_one_place() {
         let client_id = TypedUuid::new_v4();
-        let basic = || Some((client_id, SecretString::from("secret")));
-        let body_secret = || Some(OpenApiSecretString(SecretString::from("secret")));
-        let assertion = || Some("assertion".to_string());
+        let header = || basic(&client_id.to_string(), "secret");
+        let none = || authorization(None);
+        let jwt = Some(JWT_BEARER_ASSERTION_TYPE);
 
         assert!(matches!(
-            credentials(basic(), None, None, None),
+            ClientCredentials::read(&header(), fields(None, None, None, None)),
             Ok(Some(ClientCredentials::Secret(ClientSecret {
                 client_id: id,
                 source: SecretSource::AuthorizationHeader,
@@ -319,7 +398,15 @@ pub(crate) mod tests {
             }))) if id == client_id
         ));
         assert!(matches!(
-            credentials(None, Some(client_id), body_secret(), None),
+            ClientCredentials::read(&header(), fields(Some(client_id), None, None, None)),
+            Ok(Some(ClientCredentials::Secret(ClientSecret {
+                client_id: id,
+                source: SecretSource::AuthorizationHeader,
+                ..
+            }))) if id == client_id
+        ));
+        assert!(matches!(
+            ClientCredentials::read(&none(), fields(Some(client_id), Some("secret"), None, None)),
             Ok(Some(ClientCredentials::Secret(ClientSecret {
                 client_id: id,
                 source: SecretSource::Body,
@@ -327,32 +414,41 @@ pub(crate) mod tests {
             }))) if id == client_id
         ));
         assert!(matches!(
-            credentials(None, Some(client_id), None, None),
+            ClientCredentials::read(&none(), fields(Some(client_id), None, None, None)),
             Ok(Some(ClientCredentials::Public(PublicClient { client_id: id }))) if id == client_id
         ));
         assert!(matches!(
-            credentials(None, Some(client_id), None, assertion()),
+            ClientCredentials::read(&none(), fields(Some(client_id), None, jwt, Some("assertion"))),
             Ok(Some(ClientCredentials::Assertion(ClientAssertion { client_id: Some(id), .. }))) if id == client_id
         ));
         assert!(matches!(
-            credentials(None, None, None, assertion()),
+            ClientCredentials::read(&none(), fields(None, None, jwt, Some("assertion"))),
             Ok(Some(ClientCredentials::Assertion(ClientAssertion {
                 client_id: None,
                 ..
             })))
         ));
-        assert!(matches!(credentials(None, None, None, None), Ok(None)));
+        assert!(matches!(
+            ClientCredentials::read(&none(), fields(None, None, None, None)),
+            Ok(None)
+        ));
 
-        for (basic, client_id, secret, assertion) in [
-            (basic(), Some(client_id), None, None),
-            (basic(), None, body_secret(), None),
-            (None, None, body_secret(), None),
-            (basic(), None, None, assertion()),
-            (None, Some(client_id), body_secret(), assertion()),
+        for (headers, fields) in [
+            (
+                header(),
+                fields(Some(TypedUuid::new_v4()), None, None, None),
+            ),
+            (header(), fields(None, Some("secret"), None, None)),
+            (none(), fields(None, Some("secret"), None, None)),
+            (header(), fields(None, None, jwt, Some("assertion"))),
+            (
+                none(),
+                fields(Some(client_id), Some("secret"), jwt, Some("assertion")),
+            ),
         ] {
             assert_eq!(
                 OAuthErrorCode::InvalidRequest,
-                credentials(basic, client_id, secret, assertion)
+                ClientCredentials::read(&headers, fields)
                     .err()
                     .unwrap()
                     .error
@@ -360,28 +456,68 @@ pub(crate) mod tests {
         }
     }
 
+    /// Credentials that a grant does not accept are refused with 401 when they were sent in the
+    /// Authorization header (RFC 6749 §5.2).
+    #[test]
+    fn refused_header_credentials_are_unauthorized() {
+        let client_id = TypedUuid::new_v4();
+        let secret = |source| {
+            ClientCredentials::Secret(ClientSecret::new(
+                client_id,
+                SecretString::from("secret"),
+                source,
+            ))
+        };
+
+        assert_eq!(
+            ErrorStatusCode::UNAUTHORIZED,
+            secret(SecretSource::AuthorizationHeader)
+                .refuse("refused")
+                .status_code()
+        );
+        assert_eq!(
+            ErrorStatusCode::BAD_REQUEST,
+            secret(SecretSource::Body).refuse("refused").status_code()
+        );
+    }
+
     /// An Authorization header is only read when it holds basic client credentials, and a header
-    /// of any other kind is refused.
+    /// of any other kind is refused. A client id that is not a UUID is a malformed request, just
+    /// as it is in the body.
     #[test]
     fn authorization_headers_must_hold_basic_credentials() {
-        let client_id = TypedUuid::<v_model::OAuthClientId>::new_v4().to_string();
+        let client_id = TypedUuid::<OAuthClientId>::new_v4().to_string();
 
         assert!(matches!(
-            basic_credentials(Some(&client_id), Some("secret"), true),
-            Ok(Some((id, _))) if id.to_string() == client_id
+            ClientSecret::from_authorization_header(&basic(&client_id, "secret")),
+            Ok(Some(ClientSecret { client_id: id, .. })) if id.to_string() == client_id
         ));
-        assert!(matches!(basic_credentials(None, None, false), Ok(None)));
+        assert!(matches!(
+            ClientSecret::from_authorization_header(&authorization(None)),
+            Ok(None)
+        ));
 
-        for (username, password, has_header) in [
-            (None, None, true),
-            (Some("not-a-uuid"), Some("secret"), true),
+        let malformed = ClientSecret::from_authorization_header(&basic("not-a-uuid", "secret"))
+            .err()
+            .unwrap();
+        assert_eq!(
+            (OAuthErrorCode::InvalidRequest, ErrorStatusCode::BAD_REQUEST),
+            (malformed.error, malformed.status_code())
+        );
+
+        for headers in [
+            authorization(Some("Bearer token")),
+            authorization(Some(&format!(
+                "Basic {}",
+                BASE64_STANDARD.encode(&client_id)
+            ))),
         ] {
+            let error = ClientSecret::from_authorization_header(&headers)
+                .err()
+                .unwrap();
             assert_eq!(
-                OAuthErrorCode::InvalidRequest,
-                basic_credentials(username, password, has_header)
-                    .err()
-                    .unwrap()
-                    .error
+                (OAuthErrorCode::InvalidClient, ErrorStatusCode::UNAUTHORIZED),
+                (error.error, error.status_code())
             );
         }
     }
@@ -389,20 +525,23 @@ pub(crate) mod tests {
     /// Only a JWT bearer assertion is read, and never without its type.
     #[test]
     fn assertions_must_be_jwt_bearer_assertions() {
-        let jwt_bearer = || Some(JWT_BEARER_ASSERTION_TYPE.to_string());
-        let saml = || Some("urn:ietf:params:oauth:client-assertion-type:saml2-bearer".to_string());
-        let token = || Some("assertion".to_string());
+        let jwt_bearer = Some(JWT_BEARER_ASSERTION_TYPE);
+        let saml = Some("urn:ietf:params:oauth:client-assertion-type:saml2-bearer");
+        let token = Some("assertion");
 
-        assert_eq!(Ok(None), assertion(None, None));
-        assert_eq!(Ok(token()), assertion(jwt_bearer(), token()));
+        assert!(matches!(
+            fields(None, None, jwt_bearer, token).credentials(),
+            Ok(Some(ClientCredentials::Assertion(ClientAssertion { assertion, .. }))) if assertion == "assertion"
+        ));
 
-        for (assertion_type, assertion_token) in
-            [(jwt_bearer(), None), (saml(), token()), (None, token())]
+        for (assertion_type, assertion_token) in [(jwt_bearer, None), (saml, token), (None, token)]
         {
             assert_eq!(
                 OAuthErrorCode::InvalidRequest,
-                assertion(assertion_type, assertion_token)
-                    .unwrap_err()
+                fields(None, None, assertion_type, assertion_token)
+                    .credentials()
+                    .err()
+                    .unwrap()
                     .error
             );
         }
@@ -462,12 +601,34 @@ pub(crate) mod tests {
             created_at: Utc::now(),
             deleted_at: None,
         };
+        let multiple_id = TypedUuid::new_v4();
+        let multiple = OAuthClient {
+            id: multiple_id,
+            redirect_uris: [
+                "https://a.oxeng.dev/callback",
+                "https://b.oxeng.dev/callback",
+            ]
+            .into_iter()
+            .map(|redirect_uri| OAuthClientRedirectUri {
+                id: TypedUuid::new_v4(),
+                oauth_client_id: multiple_id,
+                redirect_uri: redirect_uri.to_string(),
+                created_at: Utc::now(),
+                deleted_at: None,
+            })
+            .collect(),
+            ..client.clone()
+        };
 
         let mut client_store = MockOAuthClientStore::new();
         client_store
             .expect_get()
             .with(eq(client_id), eq(false))
             .returning(move |_, _| Ok(Some(client.clone())));
+        client_store
+            .expect_get()
+            .with(eq(multiple_id), eq(false))
+            .returning(move |_, _| Ok(Some(multiple.clone())));
 
         let mut storage = MockStorage::new();
         storage.oauth_client_store = Some(Arc::new(client_store));
@@ -478,7 +639,7 @@ pub(crate) mod tests {
             .get_registered_client(
                 &ctx.builtin_registration_user(),
                 &client_id,
-                "https://not-test.oxeng.dev/callback",
+                Some("https://not-test.oxeng.dev/callback"),
             )
             .await
             .map_err(OAuthErrorResponse::from)
@@ -494,11 +655,38 @@ pub(crate) mod tests {
             .get_registered_client(
                 &ctx.builtin_registration_user(),
                 &client_id,
-                "https://test.oxeng.dev/callback",
+                Some("https://test.oxeng.dev/callback"),
             )
             .await
             .map_err(OAuthErrorResponse::from);
         assert_eq!(client_id, success.unwrap().id);
+
+        // A client with a single registered redirect URI may be named without one
+        let omitted = ctx
+            .oauth
+            .get_registered_client(&ctx.builtin_registration_user(), &client_id, None)
+            .await
+            .map_err(OAuthErrorResponse::from);
+        assert_eq!(client_id, omitted.unwrap().id);
+
+        // A client with several registered redirect URIs must be named with one of them
+        let ambiguous = ctx
+            .oauth
+            .get_registered_client(&ctx.builtin_registration_user(), &multiple_id, None)
+            .await
+            .map_err(OAuthErrorResponse::from)
+            .unwrap_err();
+        assert_eq!(OAuthErrorCode::InvalidRequest, ambiguous.error);
+        assert!(
+            ctx.oauth
+                .get_registered_client(
+                    &ctx.builtin_registration_user(),
+                    &multiple_id,
+                    Some("https://b.oxeng.dev/callback"),
+                )
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -615,8 +803,25 @@ pub(crate) mod tests {
                 .authenticate_client_secret(
                     &ctx.builtin_registration_user(),
                     &client_id,
-                    &invalid_secret.into(),
+                    &invalid_secret.clone().into(),
                     &redirect_uri,
+                    &ctx
+                )
+                .await
+                .map_err(OAuthErrorResponse::from)
+                .unwrap_err()
+                .error
+        );
+
+        // A wrong secret is refused before the redirect URI is checked
+        assert_eq!(
+            OAuthErrorCode::InvalidClient,
+            ctx.oauth
+                .authenticate_client_secret(
+                    &ctx.builtin_registration_user(),
+                    &client_id,
+                    &invalid_secret.into(),
+                    "https://unregistered.example/callback",
                     &ctx
                 )
                 .await

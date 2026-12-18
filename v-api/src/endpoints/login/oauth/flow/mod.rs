@@ -13,6 +13,7 @@ use oauth2::{
     basic::BasicClient,
 };
 use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Deserializer, de::IntoDeserializer};
 use v_model::{LoginAttempt, permissions::PermissionStorage};
 
 use super::OAuthProvider;
@@ -51,10 +52,23 @@ where
             tracing::warn!(?err, ?scope, "Client requested an invalid scope");
             Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidScope,
-                Some(format!("Invalid scope: {scope}").as_str()),
+                Some("Invalid scope"),
             ))
         }
     }
+}
+
+/// Read an optional request parameter. A parameter that is sent with an empty
+/// value is read as if it were omitted (RFC 6749 §3.1).
+pub(crate) fn optional_parameter<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .filter(|value| !value.is_empty())
+        .map(|value| T::deserialize(IntoDeserializer::<D::Error>::into_deserializer(value)))
+        .transpose()
 }
 
 /// Marks a response that carries an access token as one that must never be cached. Required by
