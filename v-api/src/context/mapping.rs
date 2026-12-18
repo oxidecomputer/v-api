@@ -105,7 +105,9 @@ where
         if caller.can(&VPermission::GetMappersAll.into()) {
             let mut mappers = MapperStore::list(
                 &*self.storage,
-                MapperFilter::default().depleted(included_depleted),
+                MapperFilter::default()
+                    .depleted(included_depleted)
+                    .expired(included_depleted),
                 &ListPagination::unlimited(),
             )
             .await?;
@@ -144,6 +146,7 @@ where
                         rule,
                         activations: new_mapper.activations,
                         max_activations: new_mapper.max_activations,
+                        expires_at: new_mapper.expires_at,
                     },
                 )
                 .await
@@ -412,6 +415,7 @@ mod tests {
                 rule: mapper.rule.clone(),
                 activations: mapper.activations,
                 max_activations: mapper.max_activations,
+                expires_at: mapper.expires_at,
                 source: MapperSource::Dynamic,
                 depleted_at: None,
                 created_at: Utc::now(),
@@ -435,6 +439,7 @@ mod tests {
             rule: json!({ "rule": "default", "groups": groups }),
             activations: None,
             max_activations: None,
+            expires_at: None,
         }
     }
 
@@ -678,6 +683,7 @@ mod tests {
             rule,
             activations: None,
             max_activations: None,
+            expires_at: None,
             source: MapperSource::Preset,
             depleted_at: None,
             created_at: Utc::now(),
