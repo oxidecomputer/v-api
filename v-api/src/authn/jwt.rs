@@ -18,7 +18,12 @@ use tracing::instrument;
 use uuid::Uuid;
 use v_model::{AccessTokenId, OAuthClientId, ServiceAccountTokenId, UserId, UserProviderId};
 
-use crate::{ApiContext, authn::Signer, context::VContext, permissions::VAppPermission};
+use crate::{
+    ApiContext,
+    authn::{Signer, audience::Audience},
+    context::VContext,
+    permissions::VAppPermission,
+};
 
 use super::SigningKeyError;
 
@@ -97,7 +102,7 @@ impl ServiceAccountClaims {
     {
         ServiceAccountClaims {
             iss: ctx.issuer(),
-            aud: ctx.public_url().to_string(),
+            aud: Audience::Api.uri(ctx.public_url()),
             sub: *client_id,
             client_id: *client_id,
             scp: scope,
@@ -149,6 +154,7 @@ mod scp_format {
 }
 
 impl UserClaims {
+    #[allow(clippy::too_many_arguments)]
     pub fn new<T>(
         ctx: &VContext<T>,
         id: Option<TypedUuid<AccessTokenId>>,
@@ -156,6 +162,7 @@ impl UserClaims {
         provider: &TypedUuid<UserProviderId>,
         client_id: Uuid,
         scope: Vec<String>,
+        audience: Audience,
         expires_at: DateTime<Utc>,
     ) -> Self
     where
@@ -163,7 +170,7 @@ impl UserClaims {
     {
         UserClaims {
             iss: ctx.issuer(),
-            aud: ctx.public_url().to_string(),
+            aud: audience.uri(ctx.public_url()),
             sub: *user,
             prv: *provider,
             client_id: Some(client_id),
@@ -179,7 +186,20 @@ impl<C> Jwt<C>
 where
     C: Debug + DeserializeOwned + Serialize,
 {
+    /// Decode a token that was issued by the service for its REST API
     pub async fn new<T>(ctx: &VContext<T>, token: &str) -> Result<Self, JwtError>
+    where
+        T: VAppPermission,
+    {
+        Self::for_audience(ctx, token, Audience::Api).await
+    }
+
+    /// Decode a token that was issued by the service for the audience
+    pub(crate) async fn for_audience<T>(
+        ctx: &VContext<T>,
+        token: &str,
+        audience: Audience,
+    ) -> Result<Self, JwtError>
     where
         T: VAppPermission,
     {
@@ -207,7 +227,7 @@ where
         tracing::trace!(?jwk, ?algorithm, "Kid matched known decoding key");
 
         let mut validation = Validation::new(algorithm?);
-        validation.set_audience(&[ctx.public_url()]);
+        validation.set_audience(&[audience.uri(ctx.public_url())]);
         validation.set_issuer(&[ctx.public_url()]);
         validation.validate_nbf = true;
 
@@ -231,7 +251,7 @@ where
         }
     }
 
-    // Extract an JWT from a Dropshot request
+    /// Extract the JWT of a request to the REST API
     pub async fn extract<T>(
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     ) -> Result<Self, JwtError>
@@ -245,7 +265,7 @@ where
 
         let token = bearer.consume().ok_or(JwtError::NoToken)?;
 
-        Self::new(rqctx.v_ctx(), &token).await
+        Self::for_audience(rqctx.v_ctx(), &token, Audience::Api).await
     }
 }
 

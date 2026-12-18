@@ -26,12 +26,21 @@ impl ApiContext for Context {
     }
 }
 
-/// The macros expand into the module that invokes them, and the saga and metrics endpoints rely
-/// on the imports that `v_system_endpoints` brings in, so all three are expanded together.
+#[cfg(feature = "mcp")]
+impl v_api::endpoints::mcp::McpToolContext for Context {
+    fn mcp_server(&self) -> &v_api::endpoints::mcp::McpToolServer<Self> {
+        unimplemented!()
+    }
+}
+
+/// The macros expand into the module that invokes them, and the saga, metrics and MCP endpoints
+/// rely on the imports that `v_system_endpoints` brings in, so all of them are expanded together.
 mod system {
     use super::{Context, Permissions};
     use dropshot::ApiDescription;
     use v_api::{inject_endpoints, v_system_endpoints};
+    #[cfg(feature = "mcp")]
+    use v_api::{inject_v_mcp_endpoints, v_mcp_endpoints};
     #[cfg(feature = "metrics")]
     use v_api::{inject_v_metrics_endpoints, v_metrics_endpoints};
     #[cfg(feature = "sagas")]
@@ -45,6 +54,9 @@ mod system {
     #[cfg(feature = "metrics")]
     v_metrics_endpoints!(Context);
 
+    #[cfg(feature = "mcp")]
+    v_mcp_endpoints!(Context);
+
     /// Register every generated endpoint. The `inject_*` macros unwrap each registration, so a
     /// path that collides with another or a handler dropshot rejects panics here intentionally.
     pub fn api() -> ApiDescription<Context> {
@@ -57,6 +69,9 @@ mod system {
 
         #[cfg(feature = "metrics")]
         inject_v_metrics_endpoints!(api);
+
+        #[cfg(feature = "mcp")]
+        inject_v_mcp_endpoints!(api);
 
         api
     }
@@ -132,4 +147,20 @@ fn metrics_endpoint_is_registered() {
         paths.contains("/v/metrics"),
         "/v/metrics was not registered"
     );
+}
+
+/// The endpoints of `v_mcp_endpoints` are reachable once `inject_v_mcp_endpoints` has run
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_endpoints_are_registered() {
+    let paths = registered_paths(&system::api());
+
+    for expected in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/mcp",
+        "/oauth/authorize",
+    ] {
+        assert!(paths.contains(expected), "{expected} was not registered");
+    }
 }

@@ -288,10 +288,11 @@ pub struct LoginAttempt {
     pub grant_type: String,
     pub device_code: Option<String>,
     pub provider_device_code: Option<String>,
+    pub resource: Option<String>,
 }
 
 impl LoginAttempt {
-    pub fn callback_url(&self) -> Result<Option<String>, url::ParseError> {
+    pub fn callback_url(&self, issuer: &str) -> Result<Option<String>, url::ParseError> {
         let redirect_uri = match &self.redirect_uri {
             Some(uri) => uri,
             None => return Ok(None),
@@ -308,6 +309,7 @@ impl LoginAttempt {
             } else if let Some(authz_code) = &self.authz_code {
                 pairs.append_pair("code", authz_code);
             }
+            pairs.append_pair("iss", issuer);
         }
 
         Ok(Some(url.to_string()))
@@ -362,6 +364,7 @@ impl NewLoginAttempt {
             grant_type,
             device_code: None,
             provider_device_code: None,
+            resource: None,
         })
     }
 }
@@ -389,6 +392,7 @@ impl From<LoginAttemptModel> for LoginAttempt {
             grant_type: value.grant_type,
             device_code: value.device_code,
             provider_device_code: value.provider_device_code,
+            resource: value.resource,
         }
     }
 }

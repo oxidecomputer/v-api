@@ -28,13 +28,14 @@ use crate::{
         jwt::{ServiceAccountClaims, TokenClaims, UserClaims},
         key::{KEY_SECRET_LEN, RawKey},
     },
-    context::ApiContext,
+    context::{ApiContext, VContext},
     permissions::VAppPermission,
     util::response::unauthorized,
 };
 
-use self::jwt::Jwt;
+use self::{audience::Audience, jwt::Jwt};
 
+pub mod audience;
 pub mod client_assertion;
 pub mod client_key;
 pub mod jwt;
@@ -84,9 +85,10 @@ impl From<Jwt<TokenClaims>> for AuthToken {
 }
 
 impl AuthToken {
-    // Extract an AuthToken from a Dropshot request
+    /// Extract the token of a request that was issued for the audience
     pub async fn extract<T>(
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+        audience: Audience,
     ) -> Result<AuthToken, AuthError>
     where
         T: VAppPermission + PermissionStorage,
@@ -98,18 +100,28 @@ impl AuthToken {
 
         let token = bearer.consume().ok_or(AuthError::NoToken)?;
 
-        let ctx = rqctx.context();
+        Self::decode(rqctx.v_ctx(), &token, audience).await
+    }
 
-        // Attempt to decode an API key from the token. If that fails then attempt to verify the
-        // token as a JWT
-        let jwt = Jwt::<TokenClaims>::new(ctx.v_ctx(), &token).await;
-
-        match jwt {
-            Ok(token) => {
+    /// Decode a token that was issued for the audience. API keys are only issued for the REST
+    /// API.
+    pub(crate) async fn decode<T>(
+        ctx: &VContext<T>,
+        token: &str,
+        audience: Audience,
+    ) -> Result<AuthToken, AuthError>
+    where
+        T: VAppPermission,
+    {
+        match (
+            Jwt::<TokenClaims>::for_audience(ctx, token, audience).await,
+            audience,
+        ) {
+            (Ok(jwt), _) => {
                 tracing::trace!("Extracted auth token");
-                Ok(token.into())
+                Ok(jwt.into())
             }
-            Err(err) => {
+            (Err(err), Audience::Api) => {
                 tracing::debug!(
                     ?err,
                     token_size = token.len(),
@@ -117,11 +129,16 @@ impl AuthToken {
                 );
 
                 Ok(AuthToken::User(UserToken::ApiKey(
-                    RawKey::decode::<KEY_SECRET_LEN>(token.as_str()).map_err(|err| {
+                    RawKey::decode::<KEY_SECRET_LEN>(token).map_err(|err| {
                         tracing::info!(?err, "Failed to parse API key");
                         AuthError::FailedToExtract
                     })?,
                 )))
+            }
+            #[cfg(feature = "mcp")]
+            (Err(err), Audience::Mcp) => {
+                tracing::info!(?err, "Token is not a JWT issued for the MCP resource");
+                Err(AuthError::FailedToExtract)
             }
         }
     }

@@ -106,6 +106,7 @@ pub struct LoginAttemptModel {
     pub grant_type: String,
     pub device_code: Option<String>,
     pub provider_device_code: Option<String>,
+    pub resource: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]

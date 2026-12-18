@@ -1109,7 +1109,10 @@ async fn test_login_attempt_error_round_trips() {
     assert_eq!(Some("access_denied"), read.error.as_deref());
     assert_eq!(Some("access_denied"), read.provider_error.as_deref());
     assert_eq!(
-        Some("https://example.com/callback?error=access_denied".to_string()),
-        read.callback_url().unwrap()
+        Some(
+            "https://example.com/callback?error=access_denied&iss=https%3A%2F%2Fapi.example.com"
+                .to_string()
+        ),
+        read.callback_url("https://api.example.com").unwrap()
     );
 }

@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use dropshot::{HttpCodedResponse, HttpError, HttpResponseHeaders, HttpResponseOk};
+use dropshot::{HttpCodedResponse, HttpError, HttpResponseHeaders};
 use http::{
     HeaderMap, HeaderValue,
     header::{CACHE_CONTROL, PRAGMA},
@@ -13,20 +13,25 @@ use oauth2::{
     basic::BasicClient,
 };
 use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Deserializer, de::IntoDeserializer};
 use v_model::{LoginAttempt, permissions::PermissionStorage};
 
 use super::OAuthProvider;
 use crate::{
+    authn::audience::Audience,
     context::VContext,
     endpoints::login::UserInfo,
     permissions::{VAppPermission, VPermission},
 };
 use error::{OAuthErrorCode, OAuthErrorResponse};
+use token::AccessTokenResponse;
 
+pub mod client_auth;
 pub mod client_credentials;
 pub mod code;
 pub mod device_token;
 pub mod error;
+pub mod token;
 
 pub use code::OAuthAuthzCodeExchangeResponse;
 
@@ -47,10 +52,23 @@ where
             tracing::warn!(?err, ?scope, "Client requested an invalid scope");
             Err(OAuthErrorResponse::new(
                 OAuthErrorCode::InvalidScope,
-                Some(format!("Invalid scope: {scope}").as_str()),
+                Some("Invalid scope"),
             ))
         }
     }
+}
+
+/// Read an optional request parameter. A parameter that is sent with an empty
+/// value is read as if it were omitted (RFC 6749 §3.1).
+pub(crate) fn optional_parameter<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .filter(|value| !value.is_empty())
+        .map(|value| T::deserialize(IntoDeserializer::<D::Error>::into_deserializer(value)))
+        .transpose()
 }
 
 /// Marks a response that carries an access token as one that must never be cached. Required by
@@ -70,6 +88,51 @@ where
     response
 }
 
+/// The access that a code exchange issues
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Issuance {
+    /// An API token that may be returned along with the tokens of the upstream identity provider
+    Api { request_idp_token: bool },
+    /// An MCP token. Upstream identity provider tokens are never returned with an MCP token.
+    #[cfg(feature = "mcp")]
+    Mcp,
+}
+
+impl Issuance {
+    /// Get the access that an exchange for the audience issues
+    pub(crate) fn new(
+        audience: Audience,
+        request_idp_token: bool,
+    ) -> Result<Self, OAuthErrorResponse> {
+        match (audience, request_idp_token) {
+            (Audience::Api, request_idp_token) => Ok(Self::Api { request_idp_token }),
+            #[cfg(feature = "mcp")]
+            (Audience::Mcp, false) => Ok(Self::Mcp),
+            #[cfg(feature = "mcp")]
+            (Audience::Mcp, true) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidRequest,
+                Some("Identity provider tokens are only issued to API logins"),
+            )),
+        }
+    }
+
+    fn audience(&self) -> Audience {
+        match self {
+            Self::Api { .. } => Audience::Api,
+            #[cfg(feature = "mcp")]
+            Self::Mcp => Audience::Mcp,
+        }
+    }
+
+    fn request_idp_token(&self) -> bool {
+        match self {
+            Self::Api { request_idp_token } => *request_idp_token,
+            #[cfg(feature = "mcp")]
+            Self::Mcp => false,
+        }
+    }
+}
+
 /// Tokens issued by the upstream identity provider during a code exchange.
 #[derive(Default)]
 pub(crate) struct UpstreamTokens {
@@ -82,9 +145,9 @@ pub(crate) async fn complete_exchange<T>(
     mut info: UserInfo,
     provider: &dyn OAuthProvider,
     attempt: &LoginAttempt,
-    request_idp_token: bool,
+    issuance: Issuance,
     upstream: UpstreamTokens,
-) -> Result<HttpResponseOk<OAuthAuthzCodeExchangeResponse>, HttpError>
+) -> Result<AccessTokenResponse, HttpError>
 where
     T: VAppPermission + PermissionStorage,
 {
@@ -99,7 +162,7 @@ where
     // We must resolve the full caller (including group permissions) rather than checking
     // only the directly assigned user permissions.
     let provide_idp_token =
-        should_provide_idp_token(ctx, request_idp_token, &api_user_info).await?;
+        should_provide_idp_token(ctx, issuance.request_idp_token(), &api_user_info).await?;
 
     // Revoke the upstream tokens whenever they will NOT be returned to the caller.
     // This covers the cases where the tokens were never requested, where the user lacks
@@ -120,16 +183,17 @@ where
         .collect::<Vec<_>>();
 
     let token = ctx
-        .generate_access_token(
+        .generate_access_token_for(
             &ctx.builtin_registration_user(),
             &api_user_info.user.id,
             &api_user_provider.id,
             attempt.client_id.into_untyped_uuid(),
             scope,
+            issuance.audience(),
         )
         .await?;
 
-    Ok(HttpResponseOk(OAuthAuthzCodeExchangeResponse {
+    Ok(AccessTokenResponse {
         token_type: "Bearer".to_string(),
         access_token: token.signed_token,
         expires_in: token.expires_in,
@@ -147,7 +211,7 @@ where
         } else {
             None
         },
-    }))
+    })
 }
 
 /// Determine if a user is allowed to retrieve the IdP token based on whether it was

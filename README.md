@@ -88,7 +88,7 @@ The following endpoints are injected by the `inject_endpoints` macro:
 | POST | /login/oauth/{provider}/code/token | Complete an authorization_code flow by exchanging an authorization code for an access token |
 | GET | /login/oauth/{provider}/device | Start an OAuth device_code flow |
 | POST | /login/oauth/{provider}/device/exchange | Complete a device_code flow by exchanging a request for an access token |
-| POST | /oauth/token | Issue an access token to an OAuth client's service account through a client_credentials grant authenticated with a `private_key_jwt` assertion |
+| POST | /oauth/token | Issue an access token through an authorization_code, client_credentials or device_code grant. Codes are exchanged through the provider their login was started with, and client_credentials grants authenticate with a `private_key_jwt` assertion |
 | GET | /.well-known/openid-configuration | Retrive OpenID configuartion information. Specifically the jwks url |
 | GET | /.well-known/jwks.json | Retrieve JWKS for verifying access tokens |
 | GET | /self | View information about the calling user |

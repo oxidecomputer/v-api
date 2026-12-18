@@ -42,6 +42,7 @@ use v_model::{
 use crate::{
     authn::{
         AuthError, AuthToken, Sign, SigningKeyError, VerificationResult, Verify,
+        audience::Audience,
         client_assertion::AssertionPolicy,
         jwt::{
             DEFAULT_JWT_EXPIRATION, JwtSigner, JwtSignerError, ServiceAccountClaims, UserClaims,
@@ -222,6 +223,15 @@ pub struct VContext<T> {
     pub user: UserContext<T>,
     #[cfg(feature = "sagas")]
     pub saga: SagaContext<T>,
+    #[cfg(feature = "mcp")]
+    mcp: Option<McpAccess>,
+}
+
+/// The provider that MCP clients sign in through and the scopes that MCP tokens may hold
+#[cfg(feature = "mcp")]
+struct McpAccess {
+    provider: OAuthProviderName,
+    scopes: Vec<String>,
 }
 
 impl<T> Debug for VContext<T> {
@@ -510,6 +520,17 @@ where
         client_id: Uuid,
         scope: Vec<String>,
     ) -> UserClaims {
+        self.generate_claims_for(api_user, api_user_provider, client_id, scope, Audience::Api)
+    }
+
+    fn generate_claims_for(
+        &self,
+        api_user: &TypedUuid<UserId>,
+        api_user_provider: &TypedUuid<UserProviderId>,
+        client_id: Uuid,
+        scope: Vec<String>,
+        audience: Audience,
+    ) -> UserClaims {
         let expires_at =
             Utc::now() + TimeDelta::try_seconds(self.auth.default_jwt_expiration()).unwrap();
         UserClaims::new(
@@ -519,6 +540,7 @@ where
             api_user_provider,
             client_id,
             scope,
+            audience,
             expires_at,
         )
     }
@@ -534,6 +556,37 @@ where
         self.auth.insert_oauth_provider(name, provider_fn);
     }
 
+    /// Register the provider that MCP clients sign in through and the scopes that MCP tokens
+    /// may hold. This enables MCP and replaces any earlier MCP provider.
+    #[cfg(feature = "mcp")]
+    pub fn insert_mcp_oauth_provider(
+        &mut self,
+        name: OAuthProviderName,
+        provider_fn: Box<dyn OAuthProviderFn>,
+        scopes: Vec<String>,
+    ) {
+        self.insert_oauth_provider(name.clone(), provider_fn);
+        self.mcp = Some(McpAccess {
+            provider: name,
+            scopes,
+        });
+    }
+
+    /// Get the provider that MCP clients sign in through
+    #[cfg(feature = "mcp")]
+    pub fn mcp_provider(&self) -> Option<&OAuthProviderName> {
+        self.mcp.as_ref().map(|mcp| &mcp.provider)
+    }
+
+    /// Get the scopes that MCP tokens may hold
+    #[cfg(feature = "mcp")]
+    pub fn mcp_scopes(&self) -> &[String] {
+        self.mcp
+            .as_ref()
+            .map(|mcp| mcp.scopes.as_slice())
+            .unwrap_or_default()
+    }
+
     pub async fn get_oauth_provider(
         &self,
         provider: &OAuthProviderName,
@@ -541,11 +594,21 @@ where
         self.auth.get_oauth_provider(provider).await
     }
 
+    /// Get the caller of a request to the REST API
     pub async fn get_caller(
         &self,
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     ) -> Result<Caller<T>, VContextCallerError<T>> {
-        self.get_caller_from_token(self.auth.authn_token(rqctx).await?.as_ref())
+        self.get_caller_for(rqctx, Audience::Api).await
+    }
+
+    /// Get the caller of a request whose token was issued for the audience
+    pub(crate) async fn get_caller_for(
+        &self,
+        rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+        audience: Audience,
+    ) -> Result<Caller<T>, VContextCallerError<T>> {
+        self.get_caller_from_token(self.auth.authn_token(rqctx, audience).await?.as_ref())
             .await
     }
 
@@ -707,7 +770,7 @@ where
         }
     }
 
-    /// Issues an access token to a user through the named client
+    /// Issue an access token for the REST API to a user through the named client
     pub async fn generate_access_token(
         &self,
         caller: &Caller<T>,
@@ -716,7 +779,29 @@ where
         client_id: Uuid,
         scope: Vec<String>,
     ) -> Result<RegisteredAccessToken, ApiError> {
-        let claims = self.generate_claims(api_user, api_user_provider, client_id, scope);
+        self.generate_access_token_for(
+            caller,
+            api_user,
+            api_user_provider,
+            client_id,
+            scope,
+            Audience::Api,
+        )
+        .await
+    }
+
+    /// Issue an access token for the audience to a user through the named client
+    pub(crate) async fn generate_access_token_for(
+        &self,
+        caller: &Caller<T>,
+        api_user: &TypedUuid<UserId>,
+        api_user_provider: &TypedUuid<UserProviderId>,
+        client_id: Uuid,
+        scope: Vec<String>,
+        audience: Audience,
+    ) -> Result<RegisteredAccessToken, ApiError> {
+        let claims =
+            self.generate_claims_for(api_user, api_user_provider, client_id, scope, audience);
         let token = self
             .user
             .register_access_token(caller, self.jwt_signer(), api_user, &claims)
@@ -1294,12 +1379,15 @@ where
             user: user_ctx,
             #[cfg(feature = "sagas")]
             saga,
+            #[cfg(feature = "mcp")]
+            mcp: None,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::authn::audience::Audience;
     use chrono::{TimeDelta, Utc};
     use mockall::predicate::eq;
     use newtype_uuid::{GenericUuid, TypedUuid};
@@ -1374,6 +1462,7 @@ mod tests {
                 &provider.id,
                 Uuid::new_v4(),
                 scope,
+                Audience::Api,
                 Utc::now().add(TimeDelta::try_seconds(300).unwrap()),
             ))
             .await
@@ -1659,6 +1748,7 @@ mod tests {
                 &TypedUuid::new_v4(),
                 Uuid::new_v4(),
                 vec![],
+                Audience::Api,
                 Utc::now().add(TimeDelta::try_seconds(300).unwrap()),
             ))
             .await
@@ -1668,6 +1758,72 @@ mod tests {
             .unwrap()
             .into();
         assert!(matches!(user, AuthToken::User(UserToken::Session(_))));
+    }
+
+    /// A token is only accepted by the resource that it was issued for.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn tokens_are_only_accepted_by_their_audience() {
+        let ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let token = async |audience| {
+            ctx.sign_jwt(&UserClaims::new(
+                &ctx,
+                None,
+                &TypedUuid::new_v4(),
+                &TypedUuid::new_v4(),
+                Uuid::new_v4(),
+                vec![],
+                audience,
+                Utc::now().add(TimeDelta::try_seconds(300).unwrap()),
+            ))
+            .await
+        };
+
+        let api_token = token(Audience::Api).await.unwrap();
+        let mcp_token = token(Audience::Mcp).await.unwrap();
+
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &api_token, Audience::Api)
+                .await
+                .is_ok()
+        );
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &api_token, Audience::Mcp)
+                .await
+                .is_err()
+        );
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &mcp_token, Audience::Mcp)
+                .await
+                .is_ok()
+        );
+        assert!(
+            Jwt::<TokenClaims>::for_audience(&ctx, &mcp_token, Audience::Api)
+                .await
+                .is_err()
+        );
+    }
+
+    /// An API key is accepted by the REST API and refused by the MCP resource.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn api_keys_are_only_accepted_by_the_api() {
+        use crate::authn::key::{KEY_SECRET_LEN, RawKey};
+        use secrecy::ExposeSecret;
+
+        let ctx = mock_context(Arc::new(MockStorage::new())).await;
+        let key = RawKey::generate::<KEY_SECRET_LEN>(&Uuid::new_v4())
+            .sign(ctx.signer())
+            .await
+            .unwrap()
+            .key();
+        let key = key.expose_secret();
+
+        assert!(matches!(
+            AuthToken::decode(&ctx, key, Audience::Api).await,
+            Ok(AuthToken::User(UserToken::ApiKey(_)))
+        ));
+        assert!(AuthToken::decode(&ctx, key, Audience::Mcp).await.is_err());
     }
 
     /// A service account caller holds the permissions of its service account, and is never a user

@@ -799,6 +799,7 @@ impl LoginAttemptStore for PostgresStore {
                 login_attempt::grant_type.eq(attempt.grant_type),
                 login_attempt::device_code.eq(attempt.device_code),
                 login_attempt::provider_device_code.eq(attempt.provider_device_code),
+                login_attempt::resource.eq(attempt.resource),
             ))
             .on_conflict(login_attempt::id)
             .do_update()

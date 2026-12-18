@@ -78,19 +78,17 @@ mod macros {
                             DeleteOAuthClientRedirectPath, DeleteOAuthClientSecretPath,
                             GetOAuthClientPath, InitialOAuthClientSecretResponse,
                         },
-                        flow::client_credentials::{
-                            client_credentials_token_op, ClientCredentialsTokenBody,
-                            ClientCredentialsTokenResponse,
-                        },
+                        flow::client_auth::{ClientAuthenticated, ClientCredentials},
+                        flow::token::{token_op, AccessTokenResponse, TokenRequest},
                         flow::code::{
                             authz_code_callback_op, authz_code_exchange_op, authz_code_redirect_op,
-                            get_public_pkce_provider_op,
+                            get_public_pkce_provider_op, CodeExchangeCredentials,
                             OAuthAuthzCodeExchangeBody, OAuthAuthzCodeExchangeResponse, OAuthAuthzCodeExchangeQuery,
-                            OAuthAuthzCodeQuery, OAuthAuthzCodeReturnQuery,
+                            AuthorizationQuery, OAuthAuthzCodeReturnQuery,
                         },
                         flow::device_token::{
                             exchange_device_token_op, device_authz_op, get_device_provider_op,
-                            DeviceTokenExchangeRequest, DeviceAuthorizationRequest,
+                            DeviceTokenExchangeRequest, DeviceAuthorizationRequest, DeviceClient,
                         },
                         OAuthProviderNameParam, OAuthProviderAuthorizationCodePkceInfo,
                         OAuthProviderDeviceInfo
@@ -373,7 +371,7 @@ mod macros {
             pub async fn authz_code_redirect(
                 rqctx: RequestContext<$context_type>,
                 path: Path<OAuthProviderNameParam>,
-                query: Query<OAuthAuthzCodeQuery>,
+                query: AuthorizationQuery,
             ) -> Result<HttpResponseTemporaryRedirect, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
                 authz_code_redirect_op(&rqctx, path, query).await
             }
@@ -401,7 +399,7 @@ mod macros {
                 rqctx: RequestContext<$context_type>,
                 query: Query<OAuthAuthzCodeExchangeQuery>,
                 path: Path<OAuthProviderNameParam>,
-                body: TypedBody<OAuthAuthzCodeExchangeBody>,
+                body: ClientAuthenticated<OAuthAuthzCodeExchangeBody, CodeExchangeCredentials>,
             ) -> Result<HttpResponseHeaders<HttpResponseOk<OAuthAuthzCodeExchangeResponse>>, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
                 authz_code_exchange_op(&rqctx, query, path, body).await
             }
@@ -459,24 +457,27 @@ mod macros {
             pub async fn exchange_device_token(
                 rqctx: RequestContext<$context_type>,
                 path: Path<OAuthProviderNameParam>,
-                body: TypedBody<DeviceTokenExchangeRequest>,
-            ) -> Result<Response<Body>, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
+                body: ClientAuthenticated<DeviceTokenExchangeRequest, DeviceClient>,
+            ) -> Result<HttpResponseHeaders<HttpResponseOk<OAuthAuthzCodeExchangeResponse>>, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
                 exchange_device_token_op(&rqctx, path, body).await
             }
 
-            // CLIENT CREDENTIALS
+            // TOKEN
 
-            /// Issue an access token to an OAuth client for authenticating as a service account
+            /// Issue an access token. The grant_type of the request selects the authorization_code,
+            /// client_credentials or device_code grant. Codes are exchanged through the provider
+            /// that their login was started with.
             #[endpoint {
                 method = POST,
                 path = "/oauth/token",
                 content_type = "application/x-www-form-urlencoded",
             }]
-            pub async fn client_credentials_token(
+            pub async fn oauth_token(
                 rqctx: RequestContext<$context_type>,
-                body: TypedBody<ClientCredentialsTokenBody>,
-            ) -> Result<HttpResponseHeaders<HttpResponseOk<ClientCredentialsTokenResponse>>, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
-                client_credentials_token_op(&rqctx, body).await
+                query: Query<OAuthAuthzCodeExchangeQuery>,
+                body: ClientAuthenticated<TokenRequest, Option<ClientCredentials>>,
+            ) -> Result<HttpResponseHeaders<HttpResponseOk<AccessTokenResponse>>, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
+                token_op(&rqctx, query, body).await
             }
 
             // MAGIC LINK
@@ -946,8 +947,8 @@ mod macros {
             $api.register(exchange_device_token)
                 .expect("Failed to register endpoint");
 
-            // Client Credentials
-            $api.register(client_credentials_token)
+            // Token
+            $api.register(oauth_token)
                 .expect("Failed to register endpoint");
 
             // Magic Link Client Management
@@ -1028,6 +1029,81 @@ mod macros {
             $api.register(list_sagas)
                 .expect("Failed to register endpoint");
             $api.register(view_saga)
+                .expect("Failed to register endpoint");
+        };
+    }
+
+    #[cfg(feature = "mcp")]
+    #[macro_export]
+    macro_rules! v_mcp_endpoints {
+        ($context_type:ident) => {
+            use v_api::endpoints::mcp::{
+                authorize_op, mcp_op, oauth_authorization_server_op, oauth_protected_resource_op,
+                AuthorizationServerMetadata, McpResponse, ProtectedResourceMetadata,
+            };
+
+            /// Start an authorization code login through the provider that MCP clients sign in
+            /// through
+            #[endpoint {
+                method = GET,
+                path = "/oauth/authorize",
+            }]
+            pub async fn oauth_authorize(
+                rqctx: RequestContext<$context_type>,
+                query: AuthorizationQuery,
+            ) -> Result<HttpResponseTemporaryRedirect, v_api::endpoints::login::oauth::flow::error::OAuthErrorResponse> {
+                authorize_op(&rqctx, query).await
+            }
+
+            /// Retrieve the OAuth authorization server metadata
+            #[endpoint {
+                method = GET,
+                path = "/.well-known/oauth-authorization-server",
+            }]
+            pub async fn oauth_authorization_server(
+                rqctx: RequestContext<$context_type>,
+            ) -> Result<HttpResponseOk<AuthorizationServerMetadata>, HttpError> {
+                oauth_authorization_server_op(&rqctx).await
+            }
+
+            /// Retrieve the OAuth protected resource metadata of the MCP endpoint
+            #[endpoint {
+                method = GET,
+                path = "/.well-known/oauth-protected-resource/mcp",
+            }]
+            pub async fn oauth_protected_resource(
+                rqctx: RequestContext<$context_type>,
+            ) -> Result<HttpResponseOk<ProtectedResourceMetadata>, HttpError> {
+                oauth_protected_resource_op(&rqctx).await
+            }
+
+            /// Send a message to the MCP server
+            #[endpoint {
+                method = POST,
+                path = "/mcp",
+                request_body_max_bytes = 4194304,
+            }]
+            pub async fn mcp(
+                rqctx: RequestContext<$context_type>,
+                body: dropshot::UntypedBody,
+            ) -> Result<McpResponse, HttpError> {
+                mcp_op(&rqctx, body).await
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[macro_export]
+    macro_rules! inject_v_mcp_endpoints {
+        ($api:ident) => {
+            // MCP endpoints
+            $api.register(oauth_authorize)
+                .expect("Failed to register endpoint");
+            $api.register(oauth_authorization_server)
+                .expect("Failed to register endpoint");
+            $api.register(oauth_protected_resource)
+                .expect("Failed to register endpoint");
+            $api.register(mcp)
                 .expect("Failed to register endpoint");
         };
     }

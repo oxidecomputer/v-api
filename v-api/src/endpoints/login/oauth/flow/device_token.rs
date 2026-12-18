@@ -3,7 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use chrono::{TimeDelta, Utc};
-use dropshot::{Body, HttpError, Method, Path, RequestContext, TypedBody};
+use dropshot::{
+    Body, HttpError, HttpResponseHeaders, HttpResponseOk, Method, Path, RequestContext, TypedBody,
+};
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use hyper::body::Bytes;
 use newtype_uuid::TypedUuid;
@@ -24,32 +26,40 @@ use v_model::{
 };
 
 use super::super::OAuthProviderNameParam;
+use super::client_auth::{ClientAuthenticated, ClientCredentials};
+use super::token::{AccessTokenResponse, TokenGrant};
+use crate::authn::audience::Audience;
+use crate::context::login::LoginAttemptCode;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
-    context::ApiContext, endpoints::login::LoginError, error::ApiError,
-    permissions::VAppPermission, response::internal_error, util::response::bad_request,
+    context::{ApiContext, VContext},
+    endpoints::login::{LoginError, oauth::OAuthProvider},
+    error::ApiError,
+    permissions::VAppPermission,
+    response::internal_error,
+    util::response::bad_request,
 };
 
 use super::{
-    DEVICE_CODE_GRANT_TYPE, UpstreamTokens, complete_exchange,
+    DEVICE_CODE_GRANT_TYPE, Issuance, OAuthAuthzCodeExchangeResponse, UpstreamTokens,
+    complete_exchange,
     error::{OAuthErrorCode, OAuthErrorResponse},
-    mark_uncacheable, requested_scope, revoke_upstream_tokens,
+    requested_scope, revoke_upstream_tokens, token_response,
 };
 use crate::endpoints::login::oauth::OAuthProviderDeviceInfo;
 
-/// Verify that this client is the client that has been named as the device client for the given
-/// provider.
-fn configured_device_client(
-    device_info: &OAuthProviderDeviceInfo,
+/// Get the device flow of a provider for the client
+fn device_flow(
+    device_info: Option<&OAuthProviderDeviceInfo>,
     client_id: TypedUuid<OAuthClientId>,
-) -> Result<TypedUuid<OAuthClientId>, OAuthErrorResponse> {
-    if device_info.client_id == client_id {
-        Ok(client_id)
-    } else {
-        Err(OAuthErrorResponse::new(
+) -> Result<&OAuthProviderDeviceInfo, OAuthErrorResponse> {
+    match device_info {
+        Some(device_info) if device_info.client_id == client_id => Ok(device_info),
+        Some(_) => Err(OAuthErrorResponse::new(
             OAuthErrorCode::InvalidClient,
             Some("client_id is not the provider's device client"),
-        ))
+        )),
+        None => Err(bad_request("Provider does not support device code flow").into()),
     }
 }
 
@@ -137,16 +147,13 @@ where
         .await
         .map_err(ApiError::OAuth)?;
 
-    let device_info = provider
-        .device_code_flow_info()
-        .ok_or_else(|| bad_request("Provider does not support device code flow"))?;
-    let client_id = configured_device_client(device_info, body.client_id)?;
+    let device_info = device_flow(provider.device_code_flow_info(), body.client_id)?;
 
     // The device client must also be a registered client. In the future we may tie maximum
     // scopes to a client as well
     let registered_client = ctx
         .oauth
-        .get_oauth_client(&ctx.builtin_registration_user(), &client_id)
+        .get_oauth_client(&ctx.builtin_registration_user(), &device_info.client_id)
         .await
         .map_err(|_| {
             OAuthErrorResponse::new(OAuthErrorCode::InvalidClient, Some("Unknown client id"))
@@ -258,13 +265,15 @@ where
         .body(serde_json::to_vec(&client_response).unwrap().into())?)
 }
 
-/// Request body for the device token exchange. The client polls this endpoint
-/// with the device_code received from the authorization step.
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+/// A provider device token exchange request without its client id
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeviceTokenExchangeRequest {
-    pub client_id: TypedUuid<OAuthClientId>,
     pub device_code: String,
     pub grant_type: String,
+    /// A resource indicator (RFC 8707 §2). Device tokens are only issued for
+    /// the REST API, so any other resource is refused.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    pub resource: Option<String>,
 }
 
 /// Body sent to the upstream provider's token endpoint during device code exchange.
@@ -278,9 +287,49 @@ struct UpstreamDeviceTokenRequest {
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
 pub struct ProxyTokenError {
-    error: String,
+    error: UpstreamErrorCode,
     error_description: Option<String>,
     error_uri: Option<String>,
+}
+
+/// The error code of an upstream answer to a device token request
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpstreamErrorCode {
+    AuthorizationPending,
+    SlowDown,
+    AccessDenied,
+    ExpiredToken,
+    InvalidGrant,
+    InvalidClient,
+    InvalidRequest,
+    InvalidScope,
+    UnauthorizedClient,
+    UnsupportedGrantType,
+    #[serde(other)]
+    Unrecognized,
+}
+
+impl UpstreamErrorCode {
+    /// Get the error that the client of a device token request is answered with. The codes of
+    /// RFC 8628 §3.5 describe the device grant and are passed on. The other codes of RFC 6749
+    /// §5.2 describe a fault in the request that the service made upstream. They are answered as
+    /// a server error.
+    /// A code that is specific to the provider is taken to reject the device code.
+    fn client_error(self) -> OAuthErrorCode {
+        match self {
+            Self::AuthorizationPending => OAuthErrorCode::AuthorizationPending,
+            Self::SlowDown => OAuthErrorCode::SlowDown,
+            Self::AccessDenied => OAuthErrorCode::AccessDenied,
+            Self::ExpiredToken => OAuthErrorCode::ExpiredToken,
+            Self::InvalidGrant | Self::Unrecognized => OAuthErrorCode::InvalidGrant,
+            Self::InvalidClient
+            | Self::InvalidRequest
+            | Self::InvalidScope
+            | Self::UnauthorizedClient
+            | Self::UnsupportedGrantType => OAuthErrorCode::ServerError,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Serialize)]
@@ -292,197 +341,246 @@ pub struct ProxyTokenResponse {
     pub scopes: Option<Vec<String>>,
 }
 
-/// Exchange a device code for an access token. This endpoint is polled by the
-/// client. Upstream pending/slow_down responses are proxied through directly.
-/// On success the login attempt is completed, the user is registered, and a
-/// v-api access token is minted.
+/// Exchange a device code for an access token
 #[instrument(skip(rqctx, body), err(Debug))]
 pub async fn exchange_device_token_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: Path<OAuthProviderNameParam>,
-    body: TypedBody<DeviceTokenExchangeRequest>,
-) -> Result<Response<Body>, OAuthErrorResponse>
+    body: ClientAuthenticated<DeviceTokenExchangeRequest, DeviceClient>,
+) -> Result<HttpResponseHeaders<HttpResponseOk<OAuthAuthzCodeExchangeResponse>>, OAuthErrorResponse>
 where
     T: VAppPermission + PermissionStorage,
 {
-    let ctx = rqctx.v_ctx();
-    let path = path.into_inner();
-    let body = body.into_inner();
+    let grant = DeviceCodeRequest::try_from(body.body)?
+        .grant(rqctx.v_ctx().public_url(), body.credentials)?;
+    let response = TokenGrant::DeviceCode(grant)
+        .exchange(rqctx.v_ctx(), Some(&path.into_inner().provider))
+        .await?;
 
-    let provider = ctx
-        .get_oauth_provider(&path.provider)
-        .await
-        .map_err(ApiError::OAuth)?;
+    Ok(token_response(HttpResponseOk(response.into())))
+}
 
-    let device_info = provider
-        .device_code_flow_info()
-        .ok_or_else(|| bad_request("Provider does not support device code flow"))?;
-    let client_id = configured_device_client(device_info, body.client_id)?;
+/// A device code grant along with the client that presents it
+#[derive(Debug)]
+pub struct DeviceCodeGrant {
+    client_id: TypedUuid<OAuthClientId>,
+    device_code: String,
+}
 
-    tracing::debug!(provider = ?provider.name(), "Acquired OAuth provider for device token exchange");
+/// A device code token request (RFC 8628 §3.4) without its grant type or client id
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeviceCodeRequest {
+    pub device_code: String,
+    /// A resource indicator (RFC 8707 §2). Device tokens are only issued for
+    /// the REST API, so any other resource is refused.
+    #[serde(default, deserialize_with = "super::optional_parameter")]
+    pub resource: Option<String>,
+}
 
-    // Only the device code grant is accepted (RFC 8628 §3.4)
-    let grant_type = device_grant_type(&body.grant_type)?;
+/// The client id that a device client sends as its only credential
+pub struct DeviceClient {
+    client_id: TypedUuid<OAuthClientId>,
+}
 
-    // Look up the login attempt by the v-api-issued device code and client_id. Only an attempt
-    // that is still open and has not expired can be exchanged.
-    let attempt = ctx
-        .login
-        .get_login_attempt_for_device_code(&body.device_code, &client_id)
-        .await
-        .map_err(|err| {
-            tracing::error!(?err, "Failed to look up device login attempt");
-            internal_error("Failed to look up login attempt")
-        })?
-        .ok_or_else(|| {
-            OAuthErrorResponse::new(
-                OAuthErrorCode::InvalidGrant,
-                Some("Unknown device code or client id"),
-            )
-        })
-        .and_then(exchangeable)?;
+impl TryFrom<Option<ClientCredentials>> for DeviceClient {
+    type Error = OAuthErrorResponse;
 
-    // Retrieve the real upstream device_code from the login attempt and proxy
-    // the token exchange to the upstream provider.
-    let upstream_device_code = attempt
-        .provider_device_code
-        .as_deref()
-        .ok_or_else(|| {
-            tracing::error!("Login attempt is missing upstream device code");
-            internal_error("Login attempt is missing upstream device code")
-        })?
-        .to_string();
-
-    let upstream_request = UpstreamDeviceTokenRequest {
-        client_id: device_info.remote.client_id.clone(),
-        device_code: upstream_device_code,
-        grant_type: grant_type.to_string(),
-        client_secret: device_info
-            .remote
-            .client_secret
-            .0
-            .expose_secret()
-            .to_string(),
-    };
-
-    let client = reqwest::Client::new();
-    let response = client
-        .request(Method::POST, &device_info.remote.token_endpoint)
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(header::ACCEPT, HeaderValue::from_static("application/json"))
-        .body(serde_urlencoded::to_string(&upstream_request).unwrap())
-        .send()
-        .await
-        .tap_err(|err| tracing::error!(?err, "Token exchange request failed"))
-        .map_err(internal_error)?;
-
-    let status = response.status();
-    let headers = response.headers().clone();
-    let bytes = response.bytes().await.map_err(internal_error)?;
-
-    if !status.is_success() {
-        // Non-success status — proxy the upstream error through (includes
-        // authorization_pending, slow_down, etc.)
-        tracing::debug!(
-            provider = ?path.provider,
-            ?status,
-            "Received error response from upstream provider during device exchange"
-        );
-        return Ok(proxy_upstream_response(bytes, headers, status));
-    }
-
-    // Try to parse as a successful token response
-    let parsed: Result<
-        StandardTokenResponse<EmptyExtraTokenFields, BasicTokenType>,
-        serde_json::Error,
-    > = serde_json::from_slice(&bytes);
-
-    match parsed {
-        Ok(parsed) => {
-            // The upstream tokens are kept so that whatever is not handed back to the caller can
-            // be revoked
-            let upstream = UpstreamTokens {
-                access_token: Some(SecretString::from(parsed.access_token().secret().as_str())),
-                refresh_token: parsed
-                    .refresh_token()
-                    .map(|token| SecretString::from(token.secret().as_str())),
-            };
-
-            // Claim the login attempt (New -> Complete). The attempt can only be claimed after
-            // the upstream exchange, since every earlier poll must leave it open. Losing the claim
-            // means a concurrent poll completed first, so the tokens this poll obtained are
-            // revoked rather than left live and unaccounted for.
-            let claimed = ctx.login.claim_device_login_attempt(attempt.clone()).await;
-            let attempt = match claimed {
-                Ok(attempt) => Ok(attempt),
-                Err(err) => {
-                    tracing::warn!(
-                        ?err,
-                        "Device login attempt was completed by a concurrent poll"
-                    );
-                    revoke_upstream_tokens(&*provider, &attempt, &upstream).await;
-                    Err(OAuthErrorResponse::new(
-                        OAuthErrorCode::InvalidGrant,
-                        Some("Device code has already been exchanged"),
-                    ))
-                }
-            }?;
-
-            // Fetch user info from the upstream provider
-            let info = provider
-                .get_user_info(parsed.access_token().secret())
-                .await
-                .map_err(LoginError::UserInfo)
-                .tap_err(|err| tracing::error!(?err, "Failed to look up user information"))?;
-
-            tracing::debug!("Verified and validated OAuth user via device flow");
-
-            let response =
-                complete_exchange(ctx, info, &*provider, &attempt, false, upstream).await?;
-
-            let exchange_response = response.0;
-
-            tracing::debug!("Completed device authorization exchange");
-
-            let mut token_response = Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(serde_json::to_string(&exchange_response).unwrap().into())?;
-            mark_uncacheable(token_response.headers_mut());
-
-            Ok(token_response)
+    fn try_from(credentials: Option<ClientCredentials>) -> Result<Self, Self::Error> {
+        match credentials {
+            Some(ClientCredentials::Public(client)) => Ok(Self {
+                client_id: client.client_id(),
+            }),
+            Some(credentials) => {
+                Err(credentials.refuse("Device clients must send only their client_id"))
+            }
+            None => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidClient,
+                Some("Missing client_id"),
+            )),
         }
-        Err(_) => {
-            // Could not parse as a token — might be a GitHub-style 200 error
-            tracing::debug!("Failed to parse a success response from the remote token endpoint");
+    }
+}
 
-            Ok(handle_token_parse_failure(
-                &path.provider.to_string(),
-                bytes,
-                headers,
-                status,
+impl DeviceCodeRequest {
+    /// Get the grant of the request for the device client that sent it
+    pub(crate) fn grant(
+        self,
+        public_url: &str,
+        client: DeviceClient,
+    ) -> Result<DeviceCodeGrant, OAuthErrorResponse> {
+        match Audience::for_resource(public_url, self.resource.as_deref()) {
+            Some(Audience::Api) => Ok(DeviceCodeGrant {
+                client_id: client.client_id,
+                device_code: self.device_code,
+            }),
+            _ => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidTarget,
+                Some("Device tokens are only issued for the REST API"),
+            )),
+        }
+    }
+}
+
+impl TryFrom<DeviceTokenExchangeRequest> for DeviceCodeRequest {
+    type Error = OAuthErrorResponse;
+
+    /// Convert a provider device exchange request into a device code request
+    fn try_from(request: DeviceTokenExchangeRequest) -> Result<Self, Self::Error> {
+        if request.grant_type == DEVICE_CODE_GRANT_TYPE {
+            Ok(Self {
+                device_code: request.device_code,
+                resource: request.resource,
+            })
+        } else {
+            Err(OAuthErrorResponse::new(
+                OAuthErrorCode::UnsupportedGrantType,
+                Some("grant_type must be urn:ietf:params:oauth:grant-type:device_code"),
             ))
         }
     }
 }
 
-/// The grant type of a device code exchange, which must be the device code grant (RFC 8628 §3.4)
-fn device_grant_type(grant_type: &str) -> Result<&'static str, OAuthErrorResponse> {
-    if grant_type == DEVICE_CODE_GRANT_TYPE {
-        Ok(DEVICE_CODE_GRANT_TYPE)
-    } else {
-        Err(OAuthErrorResponse::new(
-            OAuthErrorCode::UnsupportedGrantType,
-            Some("grant_type must be urn:ietf:params:oauth:grant-type:device_code"),
-        ))
+impl DeviceCodeGrant {
+    /// Get the code that identifies the login attempt of this grant
+    pub(crate) fn login_attempt_code(&self) -> LoginAttemptCode<'_> {
+        LoginAttemptCode::DeviceCode {
+            device_code: &self.device_code,
+            client_id: self.client_id,
+        }
+    }
+
+    /// Exchange the login attempt of this grant for an access token through the provider
+    pub(crate) async fn exchange<T>(
+        self,
+        ctx: &VContext<T>,
+        provider: &dyn OAuthProvider,
+        attempt: LoginAttempt,
+    ) -> Result<AccessTokenResponse, OAuthErrorResponse>
+    where
+        T: VAppPermission + PermissionStorage,
+    {
+        let attempt = verify_device_attempt(attempt)?;
+        let device_info = device_flow(provider.device_code_flow_info(), self.client_id)?;
+
+        tracing::debug!(provider = ?provider.name(), "Acquired OAuth provider for device token exchange");
+
+        // Retrieve the real upstream device_code from the login attempt and proxy
+        // the token exchange to the upstream provider.
+        let upstream_device_code = attempt
+            .provider_device_code
+            .as_deref()
+            .ok_or_else(|| {
+                tracing::error!("Login attempt is missing upstream device code");
+                internal_error("Login attempt is missing upstream device code")
+            })?
+            .to_string();
+
+        let upstream_request = UpstreamDeviceTokenRequest {
+            client_id: device_info.remote.client_id.clone(),
+            device_code: upstream_device_code,
+            grant_type: DEVICE_CODE_GRANT_TYPE.to_string(),
+            client_secret: device_info
+                .remote
+                .client_secret
+                .0
+                .expose_secret()
+                .to_string(),
+        };
+
+        let client = reqwest::Client::new();
+        let response = client
+            .request(Method::POST, &device_info.remote.token_endpoint)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ACCEPT, HeaderValue::from_static("application/json"))
+            .body(serde_urlencoded::to_string(&upstream_request).unwrap())
+            .send()
+            .await
+            .tap_err(|err| tracing::error!(?err, "Token exchange request failed"))
+            .map_err(internal_error)?;
+
+        let status = response.status();
+        let bytes = response.bytes().await.map_err(internal_error)?;
+
+        // Try to parse as a successful token response. A non-success status is never read as one.
+        let parsed = if status.is_success() {
+            serde_json::from_slice::<StandardTokenResponse<EmptyExtraTokenFields, BasicTokenType>>(
+                &bytes,
+            )
+            .ok()
+        } else {
+            tracing::debug!(
+                provider = ?provider.name(),
+                ?status,
+                "Received error response from upstream provider during device exchange"
+            );
+            None
+        };
+
+        match parsed {
+            Some(parsed) => {
+                // The upstream tokens are kept so that whatever is not handed back to the caller can
+                // be revoked
+                let upstream = UpstreamTokens {
+                    access_token: Some(SecretString::from(parsed.access_token().secret().as_str())),
+                    refresh_token: parsed
+                        .refresh_token()
+                        .map(|token| SecretString::from(token.secret().as_str())),
+                };
+
+                // Claim the login attempt (New -> Complete). The attempt can only be claimed after
+                // the upstream exchange, since every earlier poll must leave it open. Losing the claim
+                // means a concurrent poll completed first, so the tokens this poll obtained are
+                // revoked rather than left live and unaccounted for.
+                let claimed = ctx.login.claim_device_login_attempt(attempt.clone()).await;
+                let attempt = match claimed {
+                    Ok(attempt) => Ok(attempt),
+                    Err(err) => {
+                        tracing::warn!(
+                            ?err,
+                            "Device login attempt was completed by a concurrent poll"
+                        );
+                        revoke_upstream_tokens(provider, &attempt, &upstream).await;
+                        Err(OAuthErrorResponse::new(
+                            OAuthErrorCode::InvalidGrant,
+                            Some("Device code has already been exchanged"),
+                        ))
+                    }
+                }?;
+
+                // Fetch user info from the upstream provider
+                let info = provider
+                    .get_user_info(parsed.access_token().secret())
+                    .await
+                    .map_err(LoginError::UserInfo)
+                    .tap_err(|err| tracing::error!(?err, "Failed to look up user information"))?;
+
+                tracing::debug!("Verified and validated OAuth user via device flow");
+
+                Ok(complete_exchange(
+                    ctx,
+                    info,
+                    provider,
+                    &attempt,
+                    Issuance::Api {
+                        request_idp_token: false,
+                    },
+                    upstream,
+                )
+                .await?)
+            }
+            // The upstream provider did not answer with a token. This might be an error status, a
+            // GitHub style 200 error, or one of the pending answers of RFC 8628 §3.5.
+            None => Err(upstream_token_error(
+                &provider.name().to_string(),
+                &bytes,
+                status,
+            )),
+        }
     }
 }
 
-/// The attempt, provided its device code can still be exchanged. That is while the attempt is
-/// open and has not expired.
-///
-/// An attempt without an expiration is treated as expired.
-fn exchangeable(attempt: LoginAttempt) -> Result<LoginAttempt, OAuthErrorResponse> {
+/// Verify that the device login attempt can be exchanged
+fn verify_device_attempt(attempt: LoginAttempt) -> Result<LoginAttempt, OAuthErrorResponse> {
     if attempt.attempt_state != LoginAttemptState::New {
         Err(OAuthErrorResponse::new(
             OAuthErrorCode::InvalidGrant,
@@ -524,84 +622,168 @@ fn proxy_upstream_response(bytes: Bytes, headers: HeaderMap, status: StatusCode)
     client_response
 }
 
-/// Handle the case where the upstream provider returned a 200 status but the body
-/// could not be parsed as a valid token response.
-fn handle_token_parse_failure(
+/// Convert an upstream answer to a device token request into an OAuth error
+fn upstream_token_error(
     provider_name: &str,
-    bytes: Bytes,
-    headers: HeaderMap,
+    bytes: &[u8],
     status: StatusCode,
-) -> Response<Body> {
-    let mut error_response = match serde_json::from_slice::<ProxyTokenError>(&bytes) {
-        Ok(error) => {
-            tracing::debug!(
-                ?error,
-                provider_name,
-                "Parsed error response from OAuth provider"
-            );
-
-            let mut client_response = Response::new(Body::from(bytes));
-            *client_response.headers_mut() = filter_upstream_headers(&headers);
-            *client_response.status_mut() = status;
-            client_response
-        }
+) -> OAuthErrorResponse {
+    match serde_json::from_slice::<ProxyTokenError>(bytes) {
+        Ok(error) => match error.error.client_error() {
+            OAuthErrorCode::ServerError => {
+                tracing::error!(
+                    ?error,
+                    ?status,
+                    provider_name,
+                    "OAuth provider rejected the device token request of the service"
+                );
+                OAuthErrorResponse::new(OAuthErrorCode::ServerError, None)
+            }
+            code => {
+                tracing::debug!(
+                    ?error,
+                    ?status,
+                    provider_name,
+                    "Parsed error response from OAuth provider"
+                );
+                OAuthErrorResponse::new(code, error.error_description.as_deref())
+            }
+        },
         Err(_) => {
             tracing::warn!("Remote OAuth provider returned a response that we do not understand");
 
-            Response::new(
-                serde_json::to_vec(&OAuthErrorResponse::new(
-                    OAuthErrorCode::AccessDenied,
-                    Some(format!("{} returned a malformed response", provider_name).as_str()),
-                ))
-                .unwrap()
-                .into(),
+            OAuthErrorResponse::new(
+                OAuthErrorCode::AccessDenied,
+                Some(format!("{provider_name} returned a malformed response").as_str()),
             )
         }
-    };
-
-    *error_response.status_mut() = StatusCode::BAD_REQUEST;
-    error_response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-
-    error_response
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{self, HeaderName, SET_COOKIE},
+        header::{self, SET_COOKIE},
     };
     use hyper::body::Bytes;
 
+    use chrono::{TimeDelta, Utc};
     use newtype_uuid::TypedUuid;
+    use v_model::{LoginAttempt, schema_ext::LoginAttemptState};
+
+    use dropshot::HttpResponseError;
+    use serde_json::json;
 
     use super::{
-        configured_device_client, device_grant_type, handle_token_parse_failure,
-        proxy_upstream_response,
+        DeviceClient, DeviceCodeRequest, DeviceTokenExchangeRequest, device_flow,
+        proxy_upstream_response, upstream_token_error, verify_device_attempt,
     };
-    use crate::endpoints::login::oauth::OAuthProviderDeviceInfo;
+    use crate::endpoints::login::oauth::{
+        OAuthProviderDeviceInfo,
+        flow::{
+            client_auth::{ClientAssertion, ClientCredentials, PublicClient, decode_form},
+            error::{OAuthErrorCode, OAuthErrorResponse},
+        },
+    };
 
-    /// Only the client the provider's device flow is configured for may run it
+    /// A device code is only exchanged while its login attempt is open and unexpired.
+    #[test]
+    fn device_attempts_are_verified() {
+        let attempt = LoginAttempt {
+            id: TypedUuid::new_v4(),
+            attempt_state: LoginAttemptState::New,
+            client_id: TypedUuid::new_v4(),
+            redirect_uri: None,
+            state: None,
+            pkce_challenge: None,
+            pkce_challenge_method: None,
+            authz_code: None,
+            expires_at: Some(Utc::now() + TimeDelta::try_minutes(5).unwrap()),
+            error: None,
+            provider: "github".to_string(),
+            provider_pkce_verifier: None,
+            provider_authz_code: None,
+            provider_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            scope: String::new(),
+            grant_type: super::DEVICE_CODE_GRANT_TYPE.to_string(),
+            device_code: Some("device-code".to_string()),
+            provider_device_code: Some("upstream-code".to_string()),
+            resource: None,
+        };
+
+        assert_eq!(
+            attempt.id,
+            verify_device_attempt(attempt.clone()).unwrap().id
+        );
+
+        let exchanged = verify_device_attempt(LoginAttempt {
+            attempt_state: LoginAttemptState::Complete,
+            ..attempt.clone()
+        })
+        .unwrap_err();
+        assert_eq!(OAuthErrorCode::InvalidGrant, exchanged.error);
+
+        let expired = verify_device_attempt(LoginAttempt {
+            expires_at: Some(Utc::now() - TimeDelta::try_minutes(1).unwrap()),
+            ..attempt
+        })
+        .unwrap_err();
+        assert_eq!(OAuthErrorCode::ExpiredToken, expired.error);
+    }
+
+    /// A device client authenticates with only its client id.
+    #[test]
+    fn device_clients_send_only_their_client_id() {
+        let client_id = TypedUuid::new_v4();
+
+        assert_eq!(
+            client_id,
+            DeviceClient::try_from(Some(ClientCredentials::Public(PublicClient::new(
+                client_id
+            ))))
+            .ok()
+            .unwrap()
+            .client_id
+        );
+
+        for credentials in [
+            None,
+            Some(ClientCredentials::Assertion(ClientAssertion::new(
+                Some(client_id),
+                "assertion".to_string(),
+            ))),
+        ] {
+            assert_eq!(
+                OAuthErrorCode::InvalidClient,
+                DeviceClient::try_from(credentials).err().unwrap().error
+            );
+        }
+    }
+
+    /// Only the client that the provider's device flow is configured for may run it.
     #[test]
     fn only_the_configured_device_client_may_run_the_device_flow() {
         let device_client = TypedUuid::new_v4();
         let device_info = OAuthProviderDeviceInfo::for_test(device_client);
 
         assert_eq!(
-            Ok(device_client),
-            configured_device_client(&device_info, device_client)
+            device_client,
+            device_flow(Some(&device_info), device_client)
+                .unwrap()
+                .client_id
         );
 
-        let refused = configured_device_client(&device_info, TypedUuid::new_v4()).unwrap_err();
-        assert_eq!(
-            serde_json::to_value(&refused).unwrap()["error"],
-            serde_json::json!("invalid_client")
-        );
+        let refused = device_flow(Some(&device_info), TypedUuid::new_v4()).unwrap_err();
+        assert_eq!(OAuthErrorCode::InvalidClient, refused.error);
+
+        let unsupported = device_flow(None, device_client).unwrap_err();
+        assert_eq!(OAuthErrorCode::InvalidRequest, unsupported.error);
     }
 
+    /// The grant of a device exchange request, if it asks for the device code grant
     #[test]
     fn test_upstream_set_cookie_is_stripped_from_error_response() {
         let mut upstream_headers = HeaderMap::new();
@@ -662,85 +844,134 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_upstream_location_and_framing_headers_are_stripped_from_token_parse_failure() {
-        let mut upstream_headers = HeaderMap::new();
-        upstream_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        upstream_headers.insert(
-            header::LOCATION,
-            HeaderValue::from_static("https://evil.example.com/phishing"),
-        );
-        upstream_headers.insert(
-            HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("ALLOW-FROM https://evil.example.com"),
-        );
-
-        let body = Bytes::from_static(
-            b"{\"error\": \"slow_down\", \"error_description\": null, \"error_uri\": null}",
-        );
-        let response =
-            handle_token_parse_failure("test-provider", body, upstream_headers, StatusCode::OK);
-
-        assert!(
-            response.headers().get(header::LOCATION).is_none(),
-            "Upstream Location header must not be forwarded to the client"
-        );
-        assert!(
-            response.headers().get("x-frame-options").is_none(),
-            "Upstream X-Frame-Options header must not be forwarded to the client"
-        );
-        assert!(
-            response.headers().get(header::CONTENT_TYPE).is_some(),
-            "Content-Type should be present on the response"
-        );
+    fn grant(grant_type: &str) -> Result<DeviceCodeRequest, OAuthErrorResponse> {
+        DeviceCodeRequest::try_from(DeviceTokenExchangeRequest {
+            device_code: "device-code".to_string(),
+            grant_type: grant_type.to_string(),
+            resource: None,
+        })
     }
 
+    /// The form that device clients have always sent is still read the same way.
     #[test]
-    fn test_upstream_set_cookie_is_stripped_from_token_parse_failure() {
-        let mut upstream_headers = HeaderMap::new();
-        upstream_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        upstream_headers.insert(
-            SET_COOKIE,
-            HeaderValue::from_static("tracking=evil-tracker; Domain=.our-api.com; Path=/"),
-        );
+    fn device_exchange_forms_are_unchanged() {
+        let client_id = TypedUuid::new_v4();
+        let (id, request) = decode_form::<DeviceTokenExchangeRequest>(&format!(
+            "client_id={client_id}&device_code=device-code&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+        ))
+        .unwrap();
 
-        let body = Bytes::from_static(
-            b"{\"error\": \"authorization_pending\", \"error_description\": null, \"error_uri\": null}",
-        );
-        let response =
-            handle_token_parse_failure("test-provider", body, upstream_headers, StatusCode::OK);
-
-        assert!(
-            response.headers().get(SET_COOKIE).is_none(),
-            "Upstream Set-Cookie header must not be forwarded via token parse failure path"
-        );
+        assert_eq!(Some(client_id), id);
+        assert_eq!("device-code", request.device_code);
+        assert_eq!(super::DEVICE_CODE_GRANT_TYPE, request.grant_type);
     }
 
     #[test]
     fn test_valid_device_grant_type_is_accepted() {
-        assert!(device_grant_type("urn:ietf:params:oauth:grant-type:device_code").is_ok());
+        assert_eq!(
+            "device-code",
+            grant("urn:ietf:params:oauth:grant-type:device_code")
+                .unwrap()
+                .device_code
+        );
     }
 
     #[test]
-    fn test_invalid_device_grant_type_is_rejected() {
-        assert!(device_grant_type("authorization_code").is_err());
+    fn test_other_device_grant_types_are_rejected() {
+        for grant_type in [
+            "authorization_code",
+            "",
+            "device_code",
+            "urn:ietf:params:oauth:grant-type:device_Code",
+            "urn:ietf:params:oauth:grant-type:authorization_code",
+        ] {
+            assert_eq!(
+                OAuthErrorCode::UnsupportedGrantType,
+                grant(grant_type).unwrap_err().error,
+                "{grant_type} was accepted"
+            );
+        }
     }
 
-    #[test]
-    fn test_empty_device_grant_type_is_rejected() {
-        assert!(device_grant_type("").is_err());
+    fn error_json(error: &OAuthErrorResponse) -> serde_json::Value {
+        serde_json::to_value(error).unwrap()
     }
 
+    /// The upstream answers of RFC 8628 §3.5 keep their code and are answered with 400. An
+    /// unknown code is reported as invalid_grant. An error in the request that the service made
+    /// upstream is a server error. A body that is not an OAuth error is access_denied.
     #[test]
-    fn test_device_grant_type_rejects_similar_values() {
-        assert!(device_grant_type("device_code").is_err());
-        assert!(device_grant_type("urn:ietf:params:oauth:grant-type:device_Code").is_err());
-        assert!(device_grant_type("urn:ietf:params:oauth:grant-type:authorization_code").is_err());
+    fn upstream_device_answers_become_oauth_errors() {
+        let pending = upstream_token_error(
+            "github",
+            br#"{"error":"authorization_pending","error_description":"waiting"}"#,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(
+            json!({ "error": "authorization_pending", "error_description": "waiting" }),
+            error_json(&pending)
+        );
+        assert_eq!(400, pending.status_code().as_u16());
+
+        // GitHub answers a device poll with a 200 that carries the error
+        let slow_down = upstream_token_error("github", br#"{"error":"slow_down"}"#, StatusCode::OK);
+        assert_eq!(json!({ "error": "slow_down" }), error_json(&slow_down));
+        assert_eq!(400, slow_down.status_code().as_u16());
+
+        let unknown = upstream_token_error(
+            "github",
+            br#"{"error":"incorrect_device_code"}"#,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(json!({ "error": "invalid_grant" }), error_json(&unknown));
+
+        for code in [
+            "invalid_client",
+            "invalid_request",
+            "invalid_scope",
+            "unauthorized_client",
+            "unsupported_grant_type",
+        ] {
+            let misconfigured = upstream_token_error(
+                "github",
+                format!(r#"{{"error":"{code}","error_description":"bad client secret"}}"#)
+                    .as_bytes(),
+                StatusCode::UNAUTHORIZED,
+            );
+            assert_eq!(
+                json!({ "error": "server_error" }),
+                error_json(&misconfigured)
+            );
+            assert_eq!(500, misconfigured.status_code().as_u16(), "{code}");
+        }
+
+        let malformed = upstream_token_error("github", b"<html>", StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            json!({ "error": "access_denied", "error_description": "github returned a malformed response" }),
+            error_json(&malformed)
+        );
+    }
+
+    /// Device tokens are only issued for the REST API, so a request may name the REST API as its
+    /// resource and a request that names any other resource is refused.
+    #[test]
+    fn device_tokens_are_issued_for_the_api() {
+        let client = || DeviceClient {
+            client_id: TypedUuid::new_v4(),
+        };
+        let request = |resource: &str| DeviceCodeRequest {
+            device_code: "device-code".to_string(),
+            resource: Some(resource.to_string()),
+        };
+        let public_url = "https://api.example.com";
+
+        assert!(request(public_url).grant(public_url, client()).is_ok());
+        for resource in [
+            "https://api.example.com/mcp",
+            "https://elsewhere.example.com",
+        ] {
+            let refused = request(resource).grant(public_url, client()).err().unwrap();
+            assert_eq!(OAuthErrorCode::InvalidTarget, refused.error);
+        }
     }
 }

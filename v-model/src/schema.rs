@@ -122,6 +122,7 @@ diesel::table! {
         grant_type -> Varchar,
         device_code -> Nullable<Varchar>,
         provider_device_code -> Nullable<Varchar>,
+        resource -> Nullable<Varchar>,
     }
 }
 
