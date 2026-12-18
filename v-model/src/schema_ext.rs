@@ -184,6 +184,43 @@ impl FromSql<diesel::sql_types::Varchar, Pg> for MapperSource {
     }
 }
 
+/// What happened to a mapper
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromSqlRow, AsExpression, Serialize, Deserialize, JsonSchema,
+)]
+#[diesel(sql_type = diesel::sql_types::Varchar)]
+#[serde(rename_all = "snake_case")]
+pub enum MapperEventKind {
+    /// A caller created the mapper
+    Created,
+    /// The mapper matched a user during login
+    Activated,
+    /// A caller deleted the mapper
+    Revoked,
+}
+
+impl ToSql<diesel::sql_types::Varchar, Pg> for MapperEventKind {
+    fn to_sql(&self, out: &mut Output<Pg>) -> serialize::Result {
+        match *self {
+            MapperEventKind::Created => out.write_all(b"created")?,
+            MapperEventKind::Activated => out.write_all(b"activated")?,
+            MapperEventKind::Revoked => out.write_all(b"revoked")?,
+        }
+        Ok(IsNull::No)
+    }
+}
+
+impl FromSql<diesel::sql_types::Varchar, Pg> for MapperEventKind {
+    fn from_sql(bytes: <Pg as Backend>::RawValue<'_>) -> deserialize::Result<Self> {
+        match bytes.as_bytes() {
+            b"created" => Ok(MapperEventKind::Created),
+            b"activated" => Ok(MapperEventKind::Activated),
+            b"revoked" => Ok(MapperEventKind::Revoked),
+            x => Err(format!("Unrecognized MapperEventKind variant {:?}", x).into()),
+        }
+    }
+}
+
 impl Display for MapperSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
