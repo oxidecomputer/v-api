@@ -1261,6 +1261,7 @@ where
                     rule: config.rule,
                     activations: None,
                     max_activations: None,
+                    expires_at: None,
                     source: MapperSource::Preset,
                     depleted_at: None,
                     created_at: Utc::now(),
