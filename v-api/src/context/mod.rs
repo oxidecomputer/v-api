@@ -587,7 +587,6 @@ where
             .unwrap_or_default()
     }
 
-    /// Get the audience of the resource that the request was sent to
     pub async fn get_oauth_provider(
         &self,
         provider: &OAuthProviderName,
