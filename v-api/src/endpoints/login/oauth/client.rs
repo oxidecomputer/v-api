@@ -1009,7 +1009,11 @@ mod tests {
     #[tokio::test]
     async fn later_grants_update_from_the_generation_read() {
         let client_id = TypedUuid::new_v4();
-        let existing = service_account(client_id, vec![VPermission::CreateMapper].into(), 4);
+        let existing = service_account(
+            client_id,
+            vec![VPermission::CreateGroupMappersAll].into(),
+            4,
+        );
         let (ctx, writes) = account_ctx(client_id, Some(existing), WriteOutcome::Lands).await;
 
         add_oauth_client_permission_inner::<VPermission, VPermission>(
@@ -1026,7 +1030,7 @@ mod tests {
         let (written, generation) = &writes.updated[0];
         assert_eq!(4, *generation);
         assert!(written.permissions.can(&VPermission::CreateGroup));
-        assert!(written.permissions.can(&VPermission::CreateMapper));
+        assert!(written.permissions.can(&VPermission::CreateGroupMappersAll));
     }
 
     /// Removing needs the ability to grant the permission, and removing one value of a stored set
