@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 default = ["sagas"]
+experimental = []
 local-dev = []
 mcp = []
 metrics = ["v-api-telemetry"]
