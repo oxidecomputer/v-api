@@ -461,7 +461,7 @@ mod tests {
 
         let cannot_grant = caller_with(vec![VPermission::ManageGroup(group.id)]);
         let refused = ctx
-            .add_permission_to_group(&cannot_grant, &group.id, VPermission::CreateMapper)
+            .add_permission_to_group(&cannot_grant, &group.id, VPermission::CreateGroupMappersAll)
             .await;
         assert!(matches!(refused, Err(ResourceError::Restricted)));
         assert!(writes.lock().unwrap().is_empty());
@@ -469,25 +469,30 @@ mod tests {
         let can_grant = caller_with(vec![
             VPermission::GetGroup(group.id),
             VPermission::ManageGroup(group.id),
-            VPermission::CreateMapper,
+            VPermission::CreateGroupMappersAll,
         ]);
         let updated = ctx
-            .add_permission_to_group(&can_grant, &group.id, VPermission::CreateMapper)
+            .add_permission_to_group(&can_grant, &group.id, VPermission::CreateGroupMappersAll)
             .await
             .unwrap();
-        assert!(updated.permissions.can(&VPermission::CreateMapper));
+        assert!(updated.permissions.can(&VPermission::CreateGroupMappersAll));
     }
 
     /// Removing a group permission requires being able to grant it, so the group's members never
     /// lose permissions outside of the caller's authority
     #[tokio::test]
     async fn removing_a_group_permission_requires_grant() {
-        let (ctx, group, writes) =
-            ctx_with_group(vec![VPermission::CreateMapper, VPermission::CreateGroup].into());
+        let (ctx, group, writes) = ctx_with_group(
+            vec![VPermission::CreateGroupMappersAll, VPermission::CreateGroup].into(),
+        );
 
         let cannot_grant = caller_with(vec![VPermission::ManageGroup(group.id)]);
         let refused = ctx
-            .remove_permission_from_group(&cannot_grant, &group.id, &VPermission::CreateMapper)
+            .remove_permission_from_group(
+                &cannot_grant,
+                &group.id,
+                &VPermission::CreateGroupMappersAll,
+            )
             .await;
         assert!(matches!(refused, Err(ResourceError::Restricted)));
         assert!(writes.lock().unwrap().is_empty());
@@ -495,13 +500,17 @@ mod tests {
         let can_grant = caller_with(vec![
             VPermission::GetGroup(group.id),
             VPermission::ManageGroup(group.id),
-            VPermission::CreateMapper,
+            VPermission::CreateGroupMappersAll,
         ]);
         let updated = ctx
-            .remove_permission_from_group(&can_grant, &group.id, &VPermission::CreateMapper)
+            .remove_permission_from_group(
+                &can_grant,
+                &group.id,
+                &VPermission::CreateGroupMappersAll,
+            )
             .await
             .unwrap();
-        assert!(!updated.permissions.can(&VPermission::CreateMapper));
+        assert!(!updated.permissions.can(&VPermission::CreateGroupMappersAll));
         assert!(updated.permissions.can(&VPermission::CreateGroup));
     }
 
@@ -529,10 +538,10 @@ mod tests {
         let manager = caller_with(vec![
             VPermission::GetGroup(group.id),
             VPermission::ManageGroup(group.id),
-            VPermission::CreateMapper,
+            VPermission::CreateGroupMappersAll,
         ]);
         let conflict = ctx
-            .add_permission_to_group(&manager, &group.id, VPermission::CreateMapper)
+            .add_permission_to_group(&manager, &group.id, VPermission::CreateGroupMappersAll)
             .await;
         assert!(matches!(conflict, Err(ResourceError::Conflict)));
     }
