@@ -15,11 +15,11 @@ mod secrets;
 mod util;
 
 pub use context::{
-    ApiContext, BasePermissions, CallerExtension, ExtensionError, GroupContext, LinkContext,
-    LoginContext, MagicLinkContext, MagicLinkMessage, MagicLinkTarget, MappingContext,
-    OAuthContext, OAuthError, PresetGroupConfig, PresetMapperConfig, UnauthenticatedCaller,
-    UserContext, VApiStorage, VContext, VContextBuilder, VContextBuilderError, VContextError,
-    VContextWithCaller, auth::SecretContext,
+    ApiContext, BasePermissions, CallerExtension, ExtensionError, GroupContext,
+    GroupMembershipGrant, LinkContext, LoginContext, MagicLinkContext, MagicLinkMessage,
+    MagicLinkTarget, MappingContext, OAuthContext, OAuthError, PresetGroupConfig,
+    PresetMapperConfig, UnauthenticatedCaller, UserContext, VApiStorage, VContext, VContextBuilder,
+    VContextBuilderError, VContextError, VContextWithCaller, auth::SecretContext,
 };
 pub use util::response;
 

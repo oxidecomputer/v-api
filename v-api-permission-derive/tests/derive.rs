@@ -418,6 +418,49 @@ fn test_implies_system_manage_group_membership_all() {
 }
 
 #[test]
+fn test_implies_system_create_mapper() {
+    use v_model::AccessGroupId;
+
+    let group_id = TypedUuid::<AccessGroupId>::new_v4();
+    let other_id = TypedUuid::<AccessGroupId>::new_v4();
+
+    // Membership and mapper permissions are independent, so a group:membership:w scope does not
+    // allow creating mappers
+    assert!(!VPermission::implies(
+        &VPermission::ManageGroupMembership(group_id),
+        &VPermission::CreateGroupMapper(group_id),
+    ));
+    assert!(!VPermission::implies(
+        &VPermission::CreateGroupMapper(group_id),
+        &VPermission::ManageGroupMembership(group_id),
+    ));
+    assert!(!VPermission::implies(
+        &VPermission::ManageGroupMembershipsAll,
+        &VPermission::CreateGroupMappersAll,
+    ));
+    assert!(!VPermission::implies(
+        &VPermission::ManageGroupMembershipsAll,
+        &VPermission::CreateGroupMapper(group_id),
+    ));
+    assert!(VPermission::implies(
+        &VPermission::CreateGroupMappersAll,
+        &VPermission::CreateGroupMapper(group_id),
+    ));
+    assert!(VPermission::implies(
+        &VPermission::CreateGroupMappers(BTreeSet::from([group_id])),
+        &VPermission::CreateGroupMapper(group_id),
+    ));
+    assert!(!VPermission::implies(
+        &VPermission::CreateGroupMappers(BTreeSet::from([group_id])),
+        &VPermission::CreateGroupMapper(other_id),
+    ));
+    assert!(!VPermission::implies(
+        &VPermission::CreateGroupMapper(group_id),
+        &VPermission::CreateGroupMappersAll,
+    ));
+}
+
+#[test]
 fn test_implies_system_create_oauth_client_does_not_imply_manage() {
     use v_model::OAuthClientId;
 

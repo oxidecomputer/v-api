@@ -59,13 +59,14 @@ use crate::{
     permissions::{VAppPermission, VPermission},
     response::{ResourceErrorInner, unauthorized},
     util::response::{
-        ResourceResult, client_error, internal_error, resource_error, resource_restricted,
+        ResourceError, ResourceResult, client_error, internal_error, resource_error,
+        resource_restricted,
     },
 };
 
 pub mod auth;
 pub mod group;
-pub use group::GroupContext;
+pub use group::{GroupContext, GroupMembershipGrant};
 pub mod link;
 pub use link::LinkContext;
 pub mod login;
@@ -73,6 +74,7 @@ pub use login::LoginContext;
 pub mod magic_link;
 pub use magic_link::{MagicLinkContext, MagicLinkMessage, MagicLinkTarget};
 pub mod mapping;
+use mapping::AddMapperError;
 pub use mapping::MappingContext;
 pub mod oauth;
 pub use oauth::{
@@ -758,6 +760,80 @@ where
             .await
     }
 
+    /// Adds every user holding `email` to a group. If no user holds it yet, creates a single use
+    /// mapper that adds the first user to log in with it. Requires the same permissions as adding
+    /// an existing user to the group. `email` is expected to be normalized by the caller.
+    pub async fn grant_group_membership(
+        &self,
+        caller: &Caller<T>,
+        group_id: &TypedUuid<AccessGroupId>,
+        email: &str,
+    ) -> ResourceResult<GroupMembershipGrant, StoreError> {
+        let group = self.group.get_group(caller, group_id).await?;
+        if !UserContext::can_change_membership(caller, &group, "add") {
+            return resource_restricted();
+        }
+
+        // Looked up without the caller's view of users. The caller learns only whether the email
+        // belongs to a user, not which.
+        let filter = ApiUserProviderFilter {
+            email: Some(vec![email.to_string()]),
+            ..Default::default()
+        };
+        let user_ids =
+            ApiUserProviderStore::list(&*self.storage, filter, &ListPagination::unlimited())
+                .await?
+                .into_iter()
+                .map(|provider| provider.user_id)
+                .collect::<BTreeSet<_>>();
+
+        let mut added = false;
+        for user_id in &user_ids {
+            match self
+                .user
+                .add_user_to_group_unread(caller, user_id, &group)
+                .await
+            {
+                Ok(_) => added = true,
+                // The provider of a deleted user may outlive it
+                Err(ResourceError::DoesNotExist) => {
+                    tracing::info!(?user_id, "Skipping deleted user with matching email");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if added {
+            return Ok(GroupMembershipGrant::Added);
+        }
+
+        let rule = MappingContext::email_grant_rule(&group, email);
+        if let Some(mapper) = self.mapping.find_active_mapper(&rule).await? {
+            return Ok(GroupMembershipGrant::Pending { mapper });
+        }
+
+        let mapper = self
+            .mapping
+            .add_email_grant_mapper(&group, email)
+            .await
+            .map_err(|err| match err {
+                AddMapperError::InvalidRule => {
+                    ResourceError::InternalError(StoreError::InvariantFailed(
+                        "Mapping engine does not support email address rules".to_string(),
+                    ))
+                }
+                AddMapperError::Resource(err) => err,
+                // Email address rules do not name an account that needs resolving
+                err @ (AddMapperError::UnsupportedProvider(_) | AddMapperError::Identity(_)) => {
+                    ResourceError::InternalError(StoreError::InvariantFailed(err.to_string()))
+                }
+            })?;
+
+        tracing::info!(caller = ?caller.principal, ?group_id, mapper_id = ?mapper.id, "Created group grant mapper");
+
+        Ok(GroupMembershipGrant::Pending { mapper })
+    }
+
     pub async fn remove_api_user_from_group(
         &self,
         caller: &Caller<T>,
@@ -876,6 +952,8 @@ pub enum VContextBuilderError {
     ConflictingGroupName(String),
     #[error("Duplicate preset group name {0}")]
     DuplicateGroupName(String),
+    #[error("Preset group {group} has an unsupported permission {permission}")]
+    UnsupportedGroupPermission { group: String, permission: String },
     #[error("Duplicate mapper rule")]
     DuplicateMapperRule(String),
     #[error("Invalid mapper rule")]
@@ -1165,6 +1243,17 @@ where
                 return Err(VContextBuilderError::DuplicateGroupName(
                     duplicates.first().unwrap().to_string(),
                 ));
+            }
+
+            // Configuration naming a permission that no longer exists is outdated
+            for group in &preset_groups {
+                if let Some(permission) = group.permissions.iter().find(|p| p.is_unsupported()) {
+                    return Err(VContextBuilderError::UnsupportedGroupPermission {
+                        group: group.name.clone(),
+                        permission: serde_json::to_string(permission)
+                            .unwrap_or_else(|_| format!("{permission:?}")),
+                    });
+                }
             }
 
             // Creating a dynamic group with the name of a preset group is rejected, but a
@@ -2088,6 +2177,36 @@ mod tests {
             Err(VContextBuilderError::DuplicateGroupName(name)) => assert_eq!("admins", name),
             other => panic!(
                 "Expected to receive VContextBuilderError::DuplicateGroupName error. Instead found {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
+
+    /// A preset group naming a permission that no longer exists is outdated configuration
+    #[tokio::test]
+    async fn test_preset_group_with_unsupported_permission_is_rejected() {
+        let MockKey { signer, verifier } = mock_key("test");
+        let permissions: Permissions<VPermission> =
+            serde_json::from_value(serde_json::json!(["CreateGroup", "CreateMapper"])).unwrap();
+
+        let builder = VContextBuilder::<VPermission>::new()
+            .with_public_url("https://test_public_url".to_string())
+            .with_storage(Arc::new(MockStorage::new()))
+            .with_keys(vec![signer, verifier])
+            .with_groups(vec![PresetGroupConfig {
+                name: "admins".to_string(),
+                permissions,
+            }]);
+        #[cfg(feature = "sagas")]
+        let builder = builder.with_saga_backend(TypedUuid::new_v4(), None);
+
+        match builder.build().await {
+            Err(VContextBuilderError::UnsupportedGroupPermission { group, permission }) => {
+                assert_eq!("admins", group);
+                assert_eq!("\"CreateMapper\"", permission);
+            }
+            other => panic!(
+                "Expected to receive VContextBuilderError::UnsupportedGroupPermission error. Instead found {:?}",
                 other.map(|_| ())
             ),
         }

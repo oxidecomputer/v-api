@@ -17,9 +17,9 @@ use v_model::{
 };
 
 use crate::{
-    context::{ApiContext, VContextWithCaller},
+    context::{ApiContext, GroupMembershipGrant, VContextWithCaller},
     permissions::VAppPermission,
-    response::client_error,
+    response::{bad_request, client_error},
 };
 
 fn into_group_response<T, U>(group: AccessGroup<T>) -> AccessGroup<U>
@@ -184,4 +184,52 @@ where
             .await
             .map(into_group_response)?,
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct GrantGroupMembershipBody {
+    /// A verified email address from any login provider
+    email: String,
+}
+
+/// Adds the users with an email to a group, or creates a single use mapper that adds the first
+/// user to log in with it
+#[instrument(skip(rqctx), err(Debug))]
+pub async fn grant_group_membership_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: AccessGroupPath,
+    body: GrantGroupMembershipBody,
+) -> Result<HttpResponseOk<GroupMembershipGrant>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let email = normalize_email(&body.email).ok_or_else(|| bad_request("Invalid email"))?;
+
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    Ok(HttpResponseOk(
+        ctx.grant_group_membership(&caller, &path.group_id, &email)
+            .await?,
+    ))
+}
+
+/// Trimmed and lowercased, if it is a single valid address
+fn normalize_email(email: &str) -> Option<String> {
+    let email = email.trim().to_lowercase();
+    crate::email::email_domain(&email).map(|_| email)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_email;
+
+    #[test]
+    fn test_normalize_email() {
+        assert_eq!(
+            Some("bob@example.com".to_string()),
+            normalize_email(" Bob@Example.COM\n")
+        );
+        for email in ["", "  ", "bob", "Bob <bob@example.com>", "a@b.com,c@d.com"] {
+            assert_eq!(None, normalize_email(email), "{email:?}");
+        }
+    }
 }
