@@ -33,7 +33,7 @@ pub mod storage;
 
 pub use {
     permissions::{ArcMap, Permissions, Principal},
-    schema_ext::{AccessGroupSource, LoginAttemptState, MapperEventKind, MapperSource},
+    schema_ext::{AccessGroupSource, LoginAttemptState, MapperEventKind, MapperKind, MapperSource},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -863,6 +863,9 @@ pub struct Mapper {
     pub max_activations: Option<i32>,
     /// The mapper does not activate at or after this time
     pub expires_at: Option<DateTime<Utc>>,
+    pub kind: MapperKind,
+    /// The group an invite adds its user to. Set only for invites.
+    pub group_id: Option<TypedUuid<AccessGroupId>>,
     #[partial(NewMapper(skip))]
     pub source: MapperSource,
     #[partial(NewMapper(skip))]
@@ -884,6 +887,8 @@ impl From<MapperModel> for Mapper {
             activations: value.activations,
             max_activations: value.max_activations,
             expires_at: value.expires_at,
+            kind: value.kind,
+            group_id: value.group_id.map(TypedUuid::from_untyped_uuid),
             // By definition a stored mapper is dynamic
             source: MapperSource::Dynamic,
             depleted_at: value.depleted_at,

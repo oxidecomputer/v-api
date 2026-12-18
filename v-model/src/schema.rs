@@ -200,6 +200,8 @@ diesel::table! {
         updated_at -> Timestamptz,
         deleted_at -> Nullable<Timestamptz>,
         expires_at -> Nullable<Timestamptz>,
+        kind -> Varchar,
+        group_id -> Nullable<Uuid>,
     }
 }
 
