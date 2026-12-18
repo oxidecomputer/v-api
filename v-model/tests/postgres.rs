@@ -16,18 +16,18 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, Sub};
 use uuid::Uuid;
 use v_model::{
-    NewAccessGroup, NewApiKey, NewApiUser, NewLoginAttempt, NewMagicLink, NewMagicLinkAttempt,
-    NewMapper, NewOAuthClient, NewOAuthClientAssertion, NewOAuthClientKey, NewServiceAccount,
-    NewServiceAccountToken, OAuthClientId, UserId,
+    NewAccessGroup, NewApiKey, NewApiUser, NewApiUserProvider, NewLoginAttempt, NewMagicLink,
+    NewMagicLinkAttempt, NewMapper, NewOAuthClient, NewOAuthClientAssertion, NewOAuthClientKey,
+    NewServiceAccount, NewServiceAccountToken, OAuthClientId, UserId,
     jwk::PublicJwk,
     migrations::run_migrations_quiet,
     schema_ext::{LoginAttemptState, MagicLinkAttemptState},
     storage::{
-        AccessGroupStore, ApiKeyFilter, ApiKeyStore, ApiUserFilter, ApiUserStore, ListPagination,
-        LoginAttemptStore, MagicLinkAttemptStore, MagicLinkStore, MapperStore,
-        OAuthClientAssertionStore, OAuthClientKeyFilter, OAuthClientKeyStore, OAuthClientStore,
-        ServiceAccountStore, ServiceAccountTokenFilter, ServiceAccountTokenStore, StoreError,
-        postgres::PostgresStore,
+        AccessGroupStore, ApiKeyFilter, ApiKeyStore, ApiUserFilter, ApiUserProviderFilter,
+        ApiUserProviderStore, ApiUserStore, ListPagination, LoginAttemptStore,
+        MagicLinkAttemptStore, MagicLinkStore, MapperStore, OAuthClientAssertionStore,
+        OAuthClientKeyFilter, OAuthClientKeyStore, OAuthClientStore, ServiceAccountStore,
+        ServiceAccountTokenFilter, ServiceAccountTokenStore, StoreError, postgres::PostgresStore,
     },
 };
 
@@ -146,6 +146,79 @@ impl Drop for TestDb {
 //
 // Users are never rewritten after they are created, so the user is created with every permission
 // the rest of the test relies on.
+// Provider emails are matched ignoring case, by both user and provider lookups
+#[tokio::test]
+async fn test_provider_email_lookup_ignores_case() {
+    let db = TestDb::new("test_provider_email_lookup_ignores_case");
+    let store = PostgresStore::new(&db.url()).await.unwrap();
+
+    let user = ApiUserStore::<TestPermission>::create(
+        &store,
+        NewApiUser {
+            id: TypedUuid::new_v4(),
+            permissions: vec![].into(),
+            groups: BTreeSet::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    ApiUserProviderStore::upsert(
+        &store,
+        NewApiUserProvider {
+            id: TypedUuid::new_v4(),
+            user_id: user.user.id,
+            provider: "google".to_string(),
+            provider_id: "1".to_string(),
+            emails: vec!["Bob@Example.com".to_string()],
+            display_names: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    for email in ["bob@example.com", "BOB@EXAMPLE.COM", "Bob@Example.com"] {
+        let providers = ApiUserProviderStore::list(
+            &store,
+            ApiUserProviderFilter {
+                email: Some(vec![email.to_string()]),
+                ..Default::default()
+            },
+            &ListPagination::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(1, providers.len(), "{email}");
+        assert_eq!(vec!["Bob@Example.com".to_string()], providers[0].emails);
+
+        let users = ApiUserStore::<TestPermission>::list(
+            &store,
+            ApiUserFilter {
+                id: None,
+                email: Some(vec![email.to_string()]),
+                groups: None,
+                deleted: false,
+            },
+            &ListPagination::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(1, users.len(), "{email}");
+    }
+
+    let providers = ApiUserProviderStore::list(
+        &store,
+        ApiUserProviderFilter {
+            email: Some(vec!["alice@example.com".to_string()]),
+            ..Default::default()
+        },
+        &ListPagination::default(),
+    )
+    .await
+    .unwrap();
+    assert!(providers.is_empty());
+}
+
 #[tokio::test]
 async fn test_api_user() {
     let db = TestDb::new("test_api_user");

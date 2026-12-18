@@ -60,6 +60,20 @@ use super::{
     OAuthClientStore, ServiceAccountStore, ServiceAccountTokenFilter, ServiceAccountTokenStore,
 };
 
+diesel::define_sql_function! {
+    /// Lowercases each email. Matches the expression index on provider emails.
+    fn lower_emails(
+        emails: diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+    ) -> diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>;
+}
+
+fn lowercase_all(emails: Vec<String>) -> Vec<String> {
+    emails
+        .into_iter()
+        .map(|email| email.to_lowercase())
+        .collect()
+}
+
 pub type DbPool = Pool<ConnectionManager<PgConnection>>;
 
 #[derive(Clone)]
@@ -148,7 +162,9 @@ where
         }
 
         if let Some(email) = email {
-            query = query.filter(api_user_provider::emails.overlaps_with(email));
+            query = query.filter(
+                lower_emails(api_user_provider::emails).overlaps_with(lowercase_all(email)),
+            );
         }
 
         if let Some(groups) = groups {
@@ -542,7 +558,8 @@ impl ApiUserProviderStore for PostgresStore {
         }
 
         if let Some(email) = email {
-            query = query.filter(api_user_provider::emails.contains(email));
+            query = query
+                .filter(lower_emails(api_user_provider::emails).contains(lowercase_all(email)));
         }
 
         if !deleted {
