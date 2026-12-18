@@ -1845,6 +1845,8 @@ impl MapperStore for PostgresStore {
                 // Expired mappers are retrieved alongside depleted ones
                 expired: depleted,
                 deleted,
+                kind: None,
+                group_id: None,
             },
             &ListPagination::default().limit(1),
         )
@@ -1869,6 +1871,8 @@ impl MapperStore for PostgresStore {
             depleted,
             expired,
             deleted,
+            kind,
+            group_id,
         } = filter;
 
         if let Some(id) = id {
@@ -1882,6 +1886,16 @@ impl MapperStore for PostgresStore {
 
         if !depleted {
             query = query.filter(mapper::depleted_at.is_null());
+        }
+
+        if let Some(kind) = kind {
+            query = query.filter(mapper::kind.eq(kind));
+        }
+
+        if let Some(group_id) = group_id {
+            query = query.filter(
+                mapper::group_id.eq_any(group_id.into_iter().map(|id| id.into_untyped_uuid())),
+            );
         }
 
         if !expired {
@@ -1932,8 +1946,8 @@ impl MapperStore for PostgresStore {
         let mapper_m: MapperModel = diesel::sql_query(
             r#"
             WITH upserted AS (
-                INSERT INTO mapper (id, name, rule, activations, max_activations, depleted_at, expires_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                INSERT INTO mapper (id, name, rule, activations, max_activations, depleted_at, expires_at, kind, group_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                 ON CONFLICT (id) DO UPDATE
                 SET
                     activations = COALESCE(mapper.activations, 0) + 1,
@@ -1965,6 +1979,10 @@ impl MapperStore for PostgresStore {
         })
         .bind::<diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>, _>(
             new_mapper.expires_at,
+        )
+        .bind::<diesel::sql_types::Varchar, _>(new_mapper.kind)
+        .bind::<diesel::sql_types::Nullable<diesel::sql_types::Uuid>, _>(
+            new_mapper.group_id.map(|id| id.into_untyped_uuid()),
         )
         .get_result_async(&*self.pool.get().await?)
         .await?;

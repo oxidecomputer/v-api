@@ -524,26 +524,54 @@ where
     ) -> ResourceResult<ApiUserInfo<T>, StoreError> {
         if Self::can_make_change(caller, user_id, &change) {
             let current = self.get_stored_api_user(caller, user_id).await?;
-            let read_generation = current.user.generation;
-
-            let mut update: NewApiUser<T> = current.user.into();
-            update.permissions = update.permissions.expand_values();
-            Self::apply_change(&mut update, change);
-            update.permissions = <T as PermissionStorage>::contract(&update.permissions);
-
-            match ApiUserStore::update(&*self.storage, update, read_generation).await? {
-                Some(updated) => Ok(updated),
-                None => {
-                    tracing::info!(
-                        ?user_id,
-                        generation = read_generation,
-                        "User was written by someone else since it was read"
-                    );
-                    resource_conflict()
-                }
-            }
+            self.write_change(current, change).await
         } else {
             resource_restricted()
+        }
+    }
+
+    /// Adds a user to a group without requiring the caller to be able to read the user. Only
+    /// for callers that do not return the user's data.
+    pub(crate) async fn add_user_to_group_unread(
+        &self,
+        caller: &Caller<T>,
+        user_id: &TypedUuid<UserId>,
+        group: &AccessGroup<T>,
+    ) -> ResourceResult<ApiUserInfo<T>, StoreError> {
+        let change = UserChange::JoinGroup(group);
+        if Self::can_make_change(caller, user_id, &change) {
+            let current = ApiUserStore::get(&*self.storage, user_id, false)
+                .await
+                .optional()?;
+            self.write_change(current, change).await
+        } else {
+            resource_restricted()
+        }
+    }
+
+    async fn write_change(
+        &self,
+        current: ApiUserInfo<T>,
+        change: UserChange<'_, T>,
+    ) -> ResourceResult<ApiUserInfo<T>, StoreError> {
+        let user_id = current.user.id;
+        let read_generation = current.user.generation;
+
+        let mut update: NewApiUser<T> = current.user.into();
+        update.permissions = update.permissions.expand_values();
+        Self::apply_change(&mut update, change);
+        update.permissions = <T as PermissionStorage>::contract(&update.permissions);
+
+        match ApiUserStore::update(&*self.storage, update, read_generation).await? {
+            Some(updated) => Ok(updated),
+            None => {
+                tracing::info!(
+                    ?user_id,
+                    generation = read_generation,
+                    "User was written by someone else since it was read"
+                );
+                resource_conflict()
+            }
         }
     }
 
@@ -596,7 +624,11 @@ where
     // permissions. This is for a future larger refactoring of the data model.
 
     /// Returns true if the caller may add users to or remove users from the group.
-    fn can_change_membership(caller: &Caller<T>, group: &AccessGroup<T>, action: &str) -> bool {
+    pub(crate) fn can_change_membership(
+        caller: &Caller<T>,
+        group: &AccessGroup<T>,
+        action: &str,
+    ) -> bool {
         let can_manage_membership =
             caller.can(&VPermission::ManageGroupMembership(group.id).into());
         let can_grant_permissions = caller.can_grant_all(&group.permissions);

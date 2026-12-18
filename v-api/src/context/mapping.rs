@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use chrono::{DateTime, Utc};
 use newtype_uuid::TypedUuid;
 use serde_json::Value;
 use std::{
@@ -11,8 +12,10 @@ use std::{
 use v_model::{
     AccessGroup, AccessGroupId, Mapper, MapperId, MapperSource, NewMapper, NewMapperEvent, UserId,
     permissions::{Caller, Principal},
-    schema_ext::MapperEventKind,
-    storage::{ListPagination, MapperEventStore, MapperFilter, MapperStore, StoreError},
+    schema_ext::{MapperEventKind, MapperKind},
+    storage::{
+        ListPagination, MapperEventFilter, MapperEventStore, MapperFilter, MapperStore, StoreError,
+    },
 };
 
 use crate::{
@@ -147,6 +150,9 @@ where
                         activations: new_mapper.activations,
                         max_activations: new_mapper.max_activations,
                         expires_at: new_mapper.expires_at,
+                        // Invites are created only through the group membership endpoints
+                        kind: MapperKind::Rule,
+                        group_id: None,
                     },
                 )
                 .await
@@ -163,6 +169,116 @@ where
                 Ok(mapper)
             }
         }
+    }
+
+    /// Stores a single use invite that adds the user with `email` to `group`. Callers must have
+    /// already checked that the caller may change the group's membership.
+    pub(crate) async fn add_invite(
+        &self,
+        caller: &Caller<T>,
+        group: &AccessGroup<T>,
+        email: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Mapper, AddMapperError> {
+        // The group is named by `group_id` rather than in the rule
+        let rule = serde_json::json!({
+            "rule": "email_address",
+            "email": email,
+            "groups": [],
+        });
+        if !self.validate(&rule) {
+            return Err(AddMapperError::InvalidRule);
+        }
+
+        let id = TypedUuid::new_v4();
+        let mapper = MapperStore::upsert(
+            &*self.storage,
+            &NewMapper {
+                id,
+                name: format!("invite-{}-{}", group.name, id),
+                rule,
+                activations: Some(0),
+                max_activations: Some(1),
+                expires_at: Some(expires_at),
+                kind: MapperKind::Invite,
+                group_id: Some(group.id),
+            },
+        )
+        .await
+        .map_err(ResourceError::from)?;
+
+        self.record_mapper_event(
+            &mapper,
+            MapperEventKind::Created,
+            None,
+            Some(caller.principal),
+        )
+        .await;
+
+        Ok(mapper)
+    }
+
+    /// The invites to a group that can still be accepted. Callers must have already checked that
+    /// the caller may manage the group's membership.
+    pub(crate) async fn list_invites(
+        &self,
+        group_id: &TypedUuid<AccessGroupId>,
+    ) -> Result<Vec<Mapper>, StoreError> {
+        MapperStore::list(
+            &*self.storage,
+            MapperFilter::default()
+                .kind(Some(MapperKind::Invite))
+                .group_id(Some(vec![*group_id])),
+            &ListPagination::unlimited(),
+        )
+        .await
+    }
+
+    /// Who created each of the given mappers, where it was recorded
+    pub(crate) async fn creators(
+        &self,
+        mapper_ids: Vec<TypedUuid<MapperId>>,
+    ) -> Result<HashMap<TypedUuid<MapperId>, Principal>, StoreError> {
+        Ok(MapperEventStore::list(
+            &*self.storage,
+            MapperEventFilter::default()
+                .mapper_id(Some(mapper_ids))
+                .event(Some(MapperEventKind::Created)),
+            &ListPagination::unlimited(),
+        )
+        .await?
+        .into_iter()
+        .filter_map(|event| event.actor.map(|actor| (event.mapper_id, actor)))
+        .collect())
+    }
+
+    /// Deletes an invite to `group_id`. Callers must have already checked that the caller may
+    /// manage the group's membership.
+    pub(crate) async fn revoke_invite(
+        &self,
+        caller: &Caller<T>,
+        group_id: &TypedUuid<AccessGroupId>,
+        id: &TypedUuid<MapperId>,
+    ) -> ResourceResult<Mapper, StoreError> {
+        // Only an invite to this group, so that a group's membership permission does not reach
+        // other mappers
+        let invite = MapperStore::get(&*self.storage, id, false, false)
+            .await
+            .optional()?;
+        if invite.kind != MapperKind::Invite || invite.group_id != Some(*group_id) {
+            return Err(ResourceError::DoesNotExist);
+        }
+
+        let mapper = MapperStore::delete(&*self.storage, id).await.optional()?;
+        self.record_mapper_event(
+            &mapper,
+            MapperEventKind::Revoked,
+            None,
+            Some(caller.principal),
+        )
+        .await;
+
+        Ok(mapper)
     }
 
     async fn resolve_identity(&self, rule: &Value) -> Result<Value, AddMapperError> {
@@ -294,8 +410,16 @@ where
                     Ok(mapping) => {
                         if mapping.matches(info).await {
                             tracing::trace!(?mapper.name, "Applying mapping");
-                            let grants = mapping.grants();
-                            resolve_mapped_groups(&grants.groups, visible_groups)
+                            if mapper.kind == MapperKind::Invite {
+                                // Invites name their group by id, so a renamed group still applies
+                                mapper
+                                    .group_id
+                                    .filter(|id| visible_groups.iter().any(|group| group.id == *id))
+                                    .into_iter()
+                                    .collect()
+                            } else {
+                                resolve_mapped_groups(&mapping.grants().groups, visible_groups)
+                            }
                         } else {
                             BTreeSet::default()
                         }
@@ -401,7 +525,7 @@ mod tests {
     use v_model::{
         AccessGroup, AccessGroupSource, Mapper, MapperSource, NewMapper,
         permissions::{Caller, Permissions, Principal},
-        schema_ext::MapperEventKind,
+        schema_ext::{MapperEventKind, MapperKind},
         storage::{MockMapperEventStore, MockMapperStore, StoreError},
     };
 
@@ -441,6 +565,8 @@ mod tests {
                 activations: mapper.activations,
                 max_activations: mapper.max_activations,
                 expires_at: mapper.expires_at,
+                kind: mapper.kind,
+                group_id: mapper.group_id,
                 source: MapperSource::Dynamic,
                 depleted_at: None,
                 created_at: Utc::now(),
@@ -466,6 +592,8 @@ mod tests {
             activations: None,
             max_activations: None,
             expires_at: None,
+            kind: MapperKind::Rule,
+            group_id: None,
         }
     }
 
@@ -710,6 +838,8 @@ mod tests {
             activations: None,
             max_activations: None,
             expires_at: None,
+            kind: MapperKind::Rule,
+            group_id: None,
             source: MapperSource::Preset,
             depleted_at: None,
             created_at: Utc::now(),
@@ -838,6 +968,8 @@ mod tests {
                 activations: mapper.activations,
                 max_activations: mapper.max_activations,
                 expires_at: mapper.expires_at,
+                kind: mapper.kind,
+                group_id: mapper.group_id,
                 source: MapperSource::Dynamic,
                 depleted_at: None,
                 created_at: Utc::now(),
@@ -878,6 +1010,8 @@ mod tests {
                 activations: None,
                 max_activations: None,
                 expires_at: None,
+                kind: MapperKind::Rule,
+                group_id: None,
                 source: MapperSource::Dynamic,
                 depleted_at: None,
                 created_at: Utc::now(),
@@ -894,5 +1028,67 @@ mod tests {
 
         let mapping = MappingContext::<VPermission>::new(Arc::new(storage));
         assert_eq!(id, mapping.remove_mapper(&caller, &id).await.unwrap().id);
+    }
+
+    /// An invite names its group by id, so it applies even if the group was renamed
+    #[tokio::test]
+    async fn invites_apply_their_group_by_id() {
+        let renamed = group("renamed");
+        let visible = vec![renamed.clone()];
+        let invite = Mapper {
+            id: TypedUuid::new_v4(),
+            name: "invite".to_string(),
+            rule: json!({
+                "rule": "email_address",
+                "email": "user@example.com",
+                "groups": [],
+            }),
+            activations: Some(0),
+            max_activations: Some(1),
+            expires_at: None,
+            kind: MapperKind::Invite,
+            group_id: Some(renamed.id),
+            source: MapperSource::Dynamic,
+            depleted_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        };
+
+        let mut mapper_store = MockMapperStore::new();
+        let listed = invite.clone();
+        mapper_store
+            .expect_list()
+            .returning(move |_, _| Ok(vec![listed.clone()]));
+        let activated = invite.clone();
+        mapper_store
+            .expect_upsert()
+            .times(1)
+            .returning(move |_| Ok(activated.clone()));
+        let mut storage = MockStorage::new();
+        storage.mapper_store = Some(Arc::new(mapper_store));
+        storage.mapper_event_store = Some(Arc::new(recording_event_store()));
+
+        let mut mapping = MappingContext::new(Arc::new(storage));
+        mapping.set_engine(Some(Arc::new(DefaultMappingEngine)));
+
+        let registration = caller_with(vec![VPermission::GetMappersAll]);
+        let user = |email: &str| UserInfo {
+            external_id: ExternalUserId::MagicLink(email.to_string()),
+            verified_emails: vec![email.to_string()],
+            display_name: None,
+            idp_token: None,
+        };
+
+        let groups = mapping
+            .get_mapped_fields(
+                &registration,
+                &visible,
+                &user("user@example.com"),
+                TypedUuid::new_v4(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(BTreeSet::from([renamed.id]), groups);
     }
 }

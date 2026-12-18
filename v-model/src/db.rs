@@ -19,7 +19,7 @@ use crate::{
         oauth_client_secret, service_account, service_account_token,
     },
     schema_ext::{LoginAttemptState, MagicLinkAttemptState},
-    schema_ext::{MapperEventKind, MapperSource},
+    schema_ext::{MapperEventKind, MapperKind, MapperSource},
 };
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]
@@ -248,6 +248,8 @@ pub struct MapperModel {
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub kind: MapperKind,
+    pub group_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]
