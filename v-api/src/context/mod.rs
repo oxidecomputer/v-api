@@ -2432,6 +2432,25 @@ pub(crate) mod test_mocks {
 
     use super::{PresetGroupConfig, VContext};
 
+    /// An event store that accepts every event
+    pub fn recording_event_store() -> v_model::storage::MockMapperEventStore {
+        let mut store = v_model::storage::MockMapperEventStore::new();
+        store.expect_record().returning(|event| {
+            Ok(v_model::MapperEvent {
+                id: event.id,
+                mapper_id: event.mapper_id,
+                mapper_name: event.mapper_name.clone(),
+                event: event.event,
+                user_id: event.user_id,
+                actor: event.actor,
+                rule: event.rule.clone(),
+                source: event.source,
+                created_at: Utc::now(),
+            })
+        });
+        store
+    }
+
     // Construct a mock context that can be used in tests
     pub async fn mock_context(storage: Arc<MockStorage>) -> VContext<VPermission> {
         mock_context_with_groups(storage, Vec::new()).await

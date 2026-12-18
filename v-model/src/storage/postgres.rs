@@ -1985,7 +1985,10 @@ impl MapperEventStore for PostgresStore {
                 mapper_event::id.eq(event.id.into_untyped_uuid()),
                 mapper_event::mapper_id.eq(event.mapper_id.into_untyped_uuid()),
                 mapper_event::mapper_name.eq(event.mapper_name.clone()),
-                mapper_event::user_id.eq(event.user_id.into_untyped_uuid()),
+                mapper_event::event.eq(event.event),
+                mapper_event::user_id.eq(event.user_id.map(|id| id.into_untyped_uuid())),
+                mapper_event::actor_kind.eq(event.actor.map(|actor| actor.kind())),
+                mapper_event::actor_id.eq(event.actor.map(|actor| actor.id())),
                 mapper_event::rule.eq(event.rule.clone()),
                 mapper_event::source.eq(event.source),
             ))
@@ -2009,6 +2012,7 @@ impl MapperEventStore for PostgresStore {
             id,
             mapper_id,
             source,
+            event,
         } = filter;
 
         if let Some(id) = id {
@@ -2025,6 +2029,10 @@ impl MapperEventStore for PostgresStore {
 
         if let Some(source) = source {
             query = query.filter(mapper_event::source.eq(source));
+        }
+
+        if let Some(event) = event {
+            query = query.filter(mapper_event::event.eq(event));
         }
 
         let results = query

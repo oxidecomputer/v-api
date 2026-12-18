@@ -32,8 +32,8 @@ pub mod schema_ext;
 pub mod storage;
 
 pub use {
-    permissions::{ArcMap, Permissions},
-    schema_ext::{AccessGroupSource, LoginAttemptState, MapperSource},
+    permissions::{ArcMap, Permissions, Principal},
+    schema_ext::{AccessGroupSource, LoginAttemptState, MapperEventKind, MapperSource},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -909,7 +909,11 @@ pub struct MapperEvent {
     pub id: TypedUuid<MapperEventId>,
     pub mapper_id: TypedUuid<MapperId>,
     pub mapper_name: String,
-    pub user_id: TypedUuid<UserId>,
+    pub event: MapperEventKind,
+    /// The user that was mapped. Set only for activations.
+    pub user_id: Option<TypedUuid<UserId>>,
+    /// The caller that created or revoked the mapper
+    pub actor: Option<Principal>,
     pub rule: Value,
     pub source: MapperSource,
     #[partial(NewMapperEvent(skip))]
@@ -922,7 +926,12 @@ impl From<MapperEventModel> for MapperEvent {
             id: TypedUuid::from_untyped_uuid(value.id),
             mapper_id: TypedUuid::from_untyped_uuid(value.mapper_id),
             mapper_name: value.mapper_name,
-            user_id: TypedUuid::from_untyped_uuid(value.user_id),
+            event: value.event,
+            user_id: value.user_id.map(TypedUuid::from_untyped_uuid),
+            actor: value
+                .actor_kind
+                .zip(value.actor_id)
+                .and_then(|(kind, id)| Principal::from_parts(&kind, id)),
             rule: value.rule,
             source: value.source,
             created_at: value.created_at,
