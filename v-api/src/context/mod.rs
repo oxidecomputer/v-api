@@ -5,10 +5,9 @@
 use async_trait::async_trait;
 use auth::AuthContext;
 use chrono::{TimeDelta, Utc};
-use dropshot::{ClientErrorStatusCode, HttpError, RequestContext, RequestInfo, ServerContext};
+use dropshot::{ClientErrorStatusCode, HttpError, RequestContext, ServerContext};
 use jsonwebtoken::jwk::JwkSet;
 use newtype_uuid::{GenericUuid, TypedUuid};
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(feature = "sagas")]
@@ -589,25 +588,6 @@ where
     }
 
     /// Get the audience of the resource that the request was sent to
-    pub fn audience(&self, request: &RequestInfo) -> Audience {
-        // The path is read the same way that the router reads it, so every
-        // path that is routed to an endpoint names the same resource. This is
-        // somewhat unfortunate, but the worse case is a mismatch with dropshot.
-        let path = request
-            .uri()
-            .path()
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .map(|segment| percent_decode_str(segment).decode_utf8_lossy())
-            .fold(String::new(), |path, segment| path + "/" + &segment);
-
-        Audience::for_resource(
-            &self.public_url,
-            Some(&format!("{}{path}", self.public_url)),
-        )
-        .unwrap_or(Audience::Api)
-    }
-
     pub async fn get_oauth_provider(
         &self,
         provider: &OAuthProviderName,
@@ -615,11 +595,21 @@ where
         self.auth.get_oauth_provider(provider).await
     }
 
+    /// Get the caller of a request to the REST API
     pub async fn get_caller(
         &self,
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     ) -> Result<Caller<T>, VContextCallerError<T>> {
-        self.get_caller_from_token(self.auth.authn_token(rqctx).await?.as_ref())
+        self.get_caller_for(rqctx, Audience::Api).await
+    }
+
+    /// Get the caller of a request whose token was issued for the audience
+    pub(crate) async fn get_caller_for(
+        &self,
+        rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+        audience: Audience,
+    ) -> Result<Caller<T>, VContextCallerError<T>> {
+        self.get_caller_from_token(self.auth.authn_token(rqctx, audience).await?.as_ref())
             .await
     }
 
@@ -1430,7 +1420,7 @@ mod tests {
         util::tests::{MockKey, mock_key},
     };
 
-    use dropshot::{HttpError, RequestInfo};
+    use dropshot::HttpError;
 
     use super::{
         PresetGroupConfig, UnauthenticatedCaller, VContext, VContextCallerError,
@@ -1769,29 +1759,6 @@ mod tests {
             .unwrap()
             .into();
         assert!(matches!(user, AuthToken::User(UserToken::Session(_))));
-    }
-
-    /// A request is served for the audience of the resource that it was sent to, however the
-    /// path to that resource is written.
-    #[tokio::test]
-    async fn requests_are_served_for_the_resource_they_were_sent_to() {
-        let ctx = mock_context(Arc::new(MockStorage::new())).await;
-        let request = |path: &str| {
-            RequestInfo::new(
-                &http::Request::builder().uri(path).body(()).unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            )
-        };
-
-        assert_eq!(Audience::Api, ctx.audience(&request("/")));
-        assert_eq!(Audience::Api, ctx.audience(&request("/self")));
-        assert_eq!(Audience::Api, ctx.audience(&request("/mcp/other")));
-        assert_eq!(Audience::Api, ctx.audience(&request("/mcp%2Fother")));
-
-        #[cfg(feature = "mcp")]
-        for path in ["/mcp", "/mcp/", "//mcp", "/%6Dcp", "/mcp?session=1"] {
-            assert_eq!(Audience::Mcp, ctx.audience(&request(path)), "{path}");
-        }
     }
 
     /// A token is only accepted by the resource that it was issued for.

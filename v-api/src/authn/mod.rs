@@ -85,9 +85,10 @@ impl From<Jwt<TokenClaims>> for AuthToken {
 }
 
 impl AuthToken {
-    /// Extract the token of a request that was issued for the resource that serves the request
+    /// Extract the token of a request that was issued for the audience
     pub async fn extract<T>(
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+        audience: Audience,
     ) -> Result<AuthToken, AuthError>
     where
         T: VAppPermission + PermissionStorage,
@@ -99,8 +100,7 @@ impl AuthToken {
 
         let token = bearer.consume().ok_or(AuthError::NoToken)?;
 
-        let ctx = rqctx.v_ctx();
-        Self::decode(ctx, &token, ctx.audience(&rqctx.request)).await
+        Self::decode(rqctx.v_ctx(), &token, audience).await
     }
 
     /// Decode a token that was issued for the audience. API keys are only issued for the REST

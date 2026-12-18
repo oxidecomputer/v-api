@@ -13,6 +13,7 @@ use crate::{
     ApiContext,
     authn::{
         AuthError, AuthToken, Sign, Signer, SigningKeyError, VerificationResult, Verifier, Verify,
+        audience::Audience,
         jwt::{JwtSigner, JwtSignerError},
     },
     config::JwtConfig,
@@ -179,8 +180,9 @@ where
     pub async fn authn_token(
         &self,
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+        audience: Audience,
     ) -> Result<Option<AuthToken>, AuthError> {
-        match AuthToken::extract(rqctx).await {
+        match AuthToken::extract(rqctx, audience).await {
             Ok(token) => Ok(Some(token)),
             Err(err) => match err {
                 AuthError::NoToken => Ok(None),

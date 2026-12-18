@@ -251,7 +251,7 @@ where
         }
     }
 
-    /// Extract the JWT of a request that was issued for the resource that serves the request
+    /// Extract the JWT of a request to the REST API
     pub async fn extract<T>(
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     ) -> Result<Self, JwtError>
@@ -265,8 +265,7 @@ where
 
         let token = bearer.consume().ok_or(JwtError::NoToken)?;
 
-        let ctx = rqctx.v_ctx();
-        Self::for_audience(ctx, &token, ctx.audience(&rqctx.request)).await
+        Self::for_audience(rqctx.v_ctx(), &token, Audience::Api).await
     }
 }
 

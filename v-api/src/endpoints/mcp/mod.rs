@@ -217,9 +217,16 @@ where
     // deployments from DNS rebinding (2025-11-25 Transports §Security Warning).
     let caller = match headers.get(ORIGIN) {
         Some(_) => Err(forbidden()),
-        None => ctx.get_caller(rqctx).await.map_err(|error| {
-            metadata.challenge_unauthenticated(ctx.public_url(), headers, HttpError::from(error))
-        }),
+        None => ctx
+            .get_caller_for(rqctx, Audience::Mcp)
+            .await
+            .map_err(|error| {
+                metadata.challenge_unauthenticated(
+                    ctx.public_url(),
+                    headers,
+                    HttpError::from(error),
+                )
+            }),
     }?;
 
     match Message::read(headers, body.as_bytes()) {
@@ -235,8 +242,8 @@ mod tests {
     use async_trait::async_trait;
     use chrono::{TimeDelta, Utc};
     use dropshot::{
-        ApiDescription, ConfigDropshot, HttpError, HttpServer, RequestContext, ServerBuilder,
-        UntypedBody,
+        ApiDescription, ConfigDropshot, HttpError, HttpResponseUpdatedNoContent, HttpServer, Path,
+        RequestContext, ServerBuilder, UntypedBody,
     };
     use http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN, WWW_AUTHENTICATE};
     use newtype_uuid::TypedUuid;
@@ -432,6 +439,22 @@ mod tests {
         mcp_op(&rqctx, body).await
     }
 
+    #[derive(Deserialize, JsonSchema)]
+    struct ItemPath {
+        #[allow(dead_code)]
+        name: String,
+    }
+
+    /// A REST endpoint whose path ends in a free form segment
+    #[dropshot::endpoint { method = GET, path = "/items/{name}" }]
+    async fn item(
+        rqctx: RequestContext<TestContext>,
+        _path: Path<ItemPath>,
+    ) -> Result<HttpResponseUpdatedNoContent, HttpError> {
+        rqctx.v_ctx().get_caller(&rqctx).await?;
+        Ok(HttpResponseUpdatedNoContent())
+    }
+
     /// Start a server whose user may call the MCP endpoint with a token
     async fn start_server() -> (HttpServer<TestContext>, String, String) {
         let user_id = TypedUuid::new_v4();
@@ -504,6 +527,7 @@ mod tests {
 
         let mut api = ApiDescription::new();
         api.register(mcp).unwrap();
+        api.register(item).unwrap();
         let server = ServerBuilder::new(
             api,
             TestContext {
@@ -524,6 +548,33 @@ mod tests {
         .unwrap();
 
         (server, mcp_token, api_token)
+    }
+
+    /// A REST endpoint only accepts tokens issued for the REST API, even when its path is written
+    /// to resemble the MCP endpoint.
+    #[tokio::test]
+    async fn rest_endpoints_refuse_mcp_tokens() {
+        let (server, mcp_token, api_token) = start_server().await;
+        let client = reqwest::Client::new();
+
+        for path in ["/items/..%2Fmcp", "/items/..%5Cmcp", "/items/mcp"] {
+            let url = format!("http://{}{path}", server.local_addr());
+            let response = client
+                .get(&url)
+                .bearer_auth(&mcp_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(401, response.status().as_u16(), "{path}");
+
+            let response = client
+                .get(&url)
+                .bearer_auth(&api_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(204, response.status().as_u16(), "{path}");
+        }
     }
 
     /// The MCP endpoint answers a token issued for it, and challenges every other request with
