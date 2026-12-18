@@ -1037,7 +1037,10 @@ mod macros {
     #[macro_export]
     macro_rules! v_mcp_endpoints {
         ($context_type:ident) => {
-            use v_api::endpoints::mcp::{authorize_op, oauth_authorization_server_op, AuthorizationServerMetadata};
+            use v_api::endpoints::mcp::{
+                authorize_op, mcp_op, oauth_authorization_server_op, oauth_protected_resource_op,
+                AuthorizationServerMetadata, McpResponse, ProtectedResourceMetadata,
+            };
 
             /// Start an authorization code login through the provider that MCP clients sign in
             /// through
@@ -1062,6 +1065,29 @@ mod macros {
             ) -> Result<HttpResponseOk<AuthorizationServerMetadata>, HttpError> {
                 oauth_authorization_server_op(&rqctx).await
             }
+
+            /// Retrieve the OAuth protected resource metadata of the MCP endpoint
+            #[endpoint {
+                method = GET,
+                path = "/.well-known/oauth-protected-resource/mcp",
+            }]
+            pub async fn oauth_protected_resource(
+                rqctx: RequestContext<$context_type>,
+            ) -> Result<HttpResponseOk<ProtectedResourceMetadata>, HttpError> {
+                oauth_protected_resource_op(&rqctx).await
+            }
+
+            /// Send a message to the MCP server
+            #[endpoint {
+                method = POST,
+                path = "/mcp",
+            }]
+            pub async fn mcp(
+                rqctx: RequestContext<$context_type>,
+                body: dropshot::UntypedBody,
+            ) -> Result<McpResponse, HttpError> {
+                mcp_op(&rqctx, body).await
+            }
         }
     }
 
@@ -1073,6 +1099,10 @@ mod macros {
             $api.register(oauth_authorize)
                 .expect("Failed to register endpoint");
             $api.register(oauth_authorization_server)
+                .expect("Failed to register endpoint");
+            $api.register(oauth_protected_resource)
+                .expect("Failed to register endpoint");
+            $api.register(mcp)
                 .expect("Failed to register endpoint");
         };
     }

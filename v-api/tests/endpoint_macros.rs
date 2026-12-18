@@ -26,6 +26,13 @@ impl ApiContext for Context {
     }
 }
 
+#[cfg(feature = "mcp")]
+impl v_api::endpoints::mcp::McpToolContext for Context {
+    fn mcp_server(&self) -> &v_api::endpoints::mcp::McpToolServer<Self> {
+        unimplemented!()
+    }
+}
+
 /// The macros expand into the module that invokes them, and the saga, metrics and MCP endpoints
 /// rely on the imports that `v_system_endpoints` brings in, so all of them are expanded together.
 mod system {
@@ -150,6 +157,8 @@ fn mcp_endpoints_are_registered() {
 
     for expected in [
         "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/mcp",
         "/oauth/authorize",
     ] {
         assert!(paths.contains(expected), "{expected} was not registered");

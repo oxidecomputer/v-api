@@ -252,6 +252,39 @@ where
     }
 }
 
+/// Get the scope that a login for the audience may be granted
+#[cfg_attr(not(feature = "mcp"), allow(unused_variables))]
+fn audience_scope<T>(
+    ctx: &VContext<T>,
+    audience: Audience,
+    scope: String,
+) -> Result<String, OAuthErrorResponse>
+where
+    T: VAppPermission,
+{
+    match audience {
+        Audience::Api => Ok(scope),
+        #[cfg(feature = "mcp")]
+        Audience::Mcp => scope
+            .split(' ')
+            .filter(|scope| !scope.is_empty())
+            .map(|scope| {
+                ctx.mcp_scopes()
+                    .iter()
+                    .find(|allowed| *allowed == scope)
+                    .cloned()
+                    .ok_or_else(|| {
+                        OAuthErrorResponse::new(
+                            OAuthErrorCode::InvalidScope,
+                            Some(format!("Scope {scope} is not available to MCP clients").as_str()),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|scopes| scopes.join(" ")),
+    }
+}
+
 /// Get the audience that a token is issued for when the requested resource is
 /// checked against the resource that the login attempt authorized (RFC 8707 §2.2)
 fn granted_audience(
@@ -405,6 +438,7 @@ where
 {
     let request = AuthorizationRequest::parse::<T>(query)?;
     let audience = authorized_audience(ctx, provider, request.resource.as_deref())?;
+    let scope = audience_scope(ctx, audience, request.scope)?;
 
     // Find the configured provider for the requested remote backend. We should always have a valid
     // provider value, so if this fails then a 500 is returned
@@ -420,7 +454,7 @@ where
         provider.name().to_string(),
         client.id,
         Some(request.redirect_uri),
-        request.scope,
+        scope,
         "authorization_code".to_string(),
     )
     .map_err(|err| {
@@ -1186,8 +1220,8 @@ mod tests {
     use super::super::{UpstreamTokens, complete_exchange};
     use super::{
         AuthorizationCodeRequest, ClientCredentials, CodeExchangeCredentials,
-        OAuthAuthzCodeExchangeBody, authorized_audience, authz_code_redirect, granted_audience,
-        oauth_redirect_response,
+        OAuthAuthzCodeExchangeBody, audience_scope, authorized_audience, authz_code_redirect,
+        granted_audience, oauth_redirect_response,
     };
     use crate::endpoints::login::oauth::OAuthProvider;
     use v_model::OAuthClientId;
@@ -3154,6 +3188,7 @@ mod tests {
             ctx.insert_mcp_oauth_provider(
                 OAuthProviderName::GitHub,
                 Box::new(|| Box::new(NoOpOAuthProvider::new())),
+                vec!["read".to_string()],
             );
             assert_eq!(
                 Audience::Mcp,
@@ -3246,5 +3281,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(Some("https://api.example.com"), request.resource.as_deref());
+    }
+
+    /// A login for the REST API keeps its scope, and a login for the MCP endpoint may only ask
+    /// for the scopes that MCP tokens may hold.
+    #[tokio::test]
+    async fn mcp_logins_are_limited_to_mcp_scopes() {
+        #[allow(unused_mut)]
+        let mut ctx = mock_context(Arc::new(MockStorage::new())).await;
+
+        assert_eq!(
+            "user:info:r group:info:w",
+            audience_scope(&ctx, Audience::Api, "user:info:r group:info:w".to_string()).unwrap()
+        );
+
+        #[cfg(feature = "mcp")]
+        {
+            ctx.insert_mcp_oauth_provider(
+                OAuthProviderName::GitHub,
+                Box::new(|| Box::new(NoOpOAuthProvider::new())),
+                vec!["user:info:r".to_string()],
+            );
+
+            assert_eq!(
+                "user:info:r",
+                audience_scope(&ctx, Audience::Mcp, "user:info:r".to_string()).unwrap()
+            );
+            assert_eq!(
+                "",
+                audience_scope(&ctx, Audience::Mcp, String::new()).unwrap()
+            );
+            assert_eq!(
+                OAuthErrorCode::InvalidScope,
+                audience_scope(&ctx, Audience::Mcp, "user:info:r group:info:w".to_string())
+                    .unwrap_err()
+                    .error
+            );
+        }
     }
 }
