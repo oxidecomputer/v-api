@@ -124,7 +124,9 @@ where
         visible_groups: &[AccessGroup<T>],
         new_mapper: &NewMapper,
     ) -> Result<Mapper, AddMapperError> {
-        if !caller.can(&VPermission::CreateMapper.into()) {
+        // Checked before resolving identities so that callers that can not create any mapper
+        // can not trigger provider lookups. Each granted group is checked after resolution.
+        if !Self::can_create_any_mapper(caller, visible_groups) {
             Err(ResourceError::Restricted.into())
         } else {
             let rule = self.resolve_identity(&new_mapper.rule).await?;
@@ -171,6 +173,13 @@ where
         }
     }
 
+    fn can_create_any_mapper(caller: &Caller<T>, visible_groups: &[AccessGroup<T>]) -> bool {
+        caller.can(&VPermission::CreateGroupMappersAll.into())
+            || visible_groups
+                .iter()
+                .any(|group| caller.can(&VPermission::CreateGroupMapper(group.id).into()))
+    }
+
     // TODO: Really don't like that we are passing in the visible_groups here. Needs some more
     // thought before figuring out how this is changed.
 
@@ -195,8 +204,12 @@ where
                     .collect::<Option<Vec<_>>>();
 
                 match named {
+                    // A rule that grants no group is not tied to any group's permission
+                    Some(named) if named.is_empty() => {
+                        caller.can(&VPermission::CreateGroupMappersAll.into())
+                    }
                     Some(named) => named.iter().all(|group| {
-                        caller.can(&VPermission::ManageGroupMembership(group.id).into())
+                        caller.can(&VPermission::CreateGroupMapper(group.id).into())
                             && caller.can_grant_all(&group.permissions)
                     }),
                     None => {
@@ -430,39 +443,94 @@ mod tests {
     }
 
     /// Mapping a user into a group is the same as adding them to it, so the creator needs the
-    /// group's membership permission and must be able to grant the group's permissions
+    /// group's mapper permission and must be able to grant the group's permissions
     #[tokio::test]
-    async fn creating_a_mapper_requires_adding_to_its_groups() {
+    async fn creating_a_mapper_requires_the_group_mapper_permission() {
         let engineering = group("engineering");
-        let visible = vec![engineering.clone()];
+        let other = group("other");
+        let visible = vec![engineering.clone(), other.clone()];
         let mapping = mapping_context();
         let rule = mapper(vec!["engineering"]);
 
-        let no_membership = caller_with(vec![VPermission::CreateMapper, VPermission::CreateGroup]);
-        let refused = mapping.add_mapper(&no_membership, &visible, &rule).await;
-        assert!(matches!(
-            refused,
-            Err(AddMapperError::Resource(ResourceError::Restricted))
-        ));
+        for caller in [
+            caller_with(vec![
+                VPermission::CreateGroupMapper(other.id),
+                VPermission::CreateGroup,
+            ]),
+            caller_with(vec![VPermission::CreateGroupMapper(engineering.id)]),
+            // Membership permissions do not allow creating mappers
+            caller_with(vec![
+                VPermission::ManageGroupMembership(engineering.id),
+                VPermission::CreateGroup,
+            ]),
+            caller_with(vec![
+                VPermission::ManageGroupMembershipsAll,
+                VPermission::CreateGroup,
+            ]),
+        ] {
+            let refused = mapping.add_mapper(&caller, &visible, &rule).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(AddMapperError::Resource(ResourceError::Restricted))
+                ),
+                "{:?}",
+                caller.permissions
+            );
+        }
 
-        let cannot_grant_group = caller_with(vec![
-            VPermission::CreateMapper,
-            VPermission::ManageGroupMembership(engineering.id),
-        ]);
+        for caller in [
+            caller_with(vec![
+                VPermission::CreateGroupMapper(engineering.id),
+                VPermission::CreateGroup,
+            ]),
+            caller_with(vec![
+                VPermission::CreateGroupMappers(BTreeSet::from([engineering.id, other.id])),
+                VPermission::CreateGroup,
+            ]),
+            caller_with(vec![
+                VPermission::CreateGroupMappersAll,
+                VPermission::CreateGroup,
+            ]),
+        ] {
+            assert!(
+                mapping.add_mapper(&caller, &visible, &rule).await.is_ok(),
+                "{:?}",
+                caller.permissions
+            );
+        }
+    }
+
+    /// A rule that adds users to no group is not covered by any one group's permission
+    #[tokio::test]
+    async fn creating_a_mapper_for_no_groups_requires_all() {
+        let engineering = group("engineering");
+        let visible = vec![engineering.clone()];
+        let mapping = mapping_context();
+        let rule = mapper(vec![]);
+
         let refused = mapping
-            .add_mapper(&cannot_grant_group, &visible, &rule)
+            .add_mapper(
+                &caller_with(vec![VPermission::CreateGroupMapper(engineering.id)]),
+                &visible,
+                &rule,
+            )
             .await;
         assert!(matches!(
             refused,
             Err(AddMapperError::Resource(ResourceError::Restricted))
         ));
 
-        let can_add = caller_with(vec![
-            VPermission::CreateMapper,
-            VPermission::ManageGroupMembership(engineering.id),
-            VPermission::CreateGroup,
-        ]);
-        assert!(mapping.add_mapper(&can_add, &visible, &rule).await.is_ok());
+        assert!(
+            mapping
+                .add_mapper(
+                    &caller_with(vec![VPermission::CreateGroupMappersAll]),
+                    &visible,
+                    &rule
+                )
+                .await
+                .is_ok()
+        );
     }
 
     /// Every group a rule names must be one the caller can see. A name that resolves to nothing
@@ -475,8 +543,7 @@ mod tests {
         let rule = mapper(vec!["engineering", "not-visible"]);
 
         let caller = caller_with(vec![
-            VPermission::CreateMapper,
-            VPermission::ManageGroupMembershipsAll,
+            VPermission::CreateGroupMappersAll,
             VPermission::CreateGroup,
         ]);
         let refused = mapping.add_mapper(&caller, &visible, &rule).await;
@@ -512,8 +579,7 @@ mod tests {
 
     fn mapper_admin(group: &AccessGroup<VPermission>) -> Caller<VPermission> {
         caller_with(vec![
-            VPermission::CreateMapper,
-            VPermission::ManageGroupMembership(group.id),
+            VPermission::CreateGroupMapper(group.id),
             VPermission::CreateGroup,
         ])
     }
@@ -689,8 +755,7 @@ mod tests {
         let visible = vec![engineering.clone()];
         let mapping = mapping_context();
         let caller = caller_with(vec![
-            VPermission::CreateMapper,
-            VPermission::ManageGroupMembershipsAll,
+            VPermission::CreateGroupMappersAll,
             VPermission::CreateGroup,
         ]);
 

@@ -146,4 +146,29 @@ mod tests {
         assert!(stored.can(&VPermission::GetGroup(group)));
         assert!(!stored.iter().any(|p| p == &VPermission::GetGroupsJoined));
     }
+
+    /// CreateMapper has been removed in favor of the per group CreateGroupMapper permissions,
+    /// and is read as unsupported.
+    #[test]
+    fn create_mapper_is_unsupported() {
+        let group = TypedUuid::new_v4();
+
+        assert!(
+            serde_json::from_value::<VPermission>(serde_json::json!("CreateMapper"))
+                .unwrap()
+                .is_unsupported()
+        );
+        assert_eq!(
+            VPermission::CreateGroupMapper(group),
+            serde_json::from_value::<VPermission>(
+                serde_json::json!({ "CreateGroupMapper": group })
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            VPermission::CreateGroupMappersAll,
+            serde_json::from_value::<VPermission>(serde_json::json!("CreateGroupMappersAll"))
+                .unwrap()
+        );
+    }
 }
