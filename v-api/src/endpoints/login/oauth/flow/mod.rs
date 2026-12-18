@@ -74,6 +74,51 @@ where
     response
 }
 
+/// The access that a code exchange issues
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Issuance {
+    /// An API token that may be returned along with the tokens of the upstream identity provider
+    Api { request_idp_token: bool },
+    /// An MCP token. Upstream identity provider tokens are never returned with an MCP token.
+    #[cfg(feature = "mcp")]
+    Mcp,
+}
+
+impl Issuance {
+    /// Get the access that an exchange for the audience issues
+    pub(crate) fn new(
+        audience: Audience,
+        request_idp_token: bool,
+    ) -> Result<Self, OAuthErrorResponse> {
+        match (audience, request_idp_token) {
+            (Audience::Api, request_idp_token) => Ok(Self::Api { request_idp_token }),
+            #[cfg(feature = "mcp")]
+            (Audience::Mcp, false) => Ok(Self::Mcp),
+            #[cfg(feature = "mcp")]
+            (Audience::Mcp, true) => Err(OAuthErrorResponse::new(
+                OAuthErrorCode::InvalidRequest,
+                Some("Identity provider tokens are only issued to API logins"),
+            )),
+        }
+    }
+
+    fn audience(&self) -> Audience {
+        match self {
+            Self::Api { .. } => Audience::Api,
+            #[cfg(feature = "mcp")]
+            Self::Mcp => Audience::Mcp,
+        }
+    }
+
+    fn request_idp_token(&self) -> bool {
+        match self {
+            Self::Api { request_idp_token } => *request_idp_token,
+            #[cfg(feature = "mcp")]
+            Self::Mcp => false,
+        }
+    }
+}
+
 /// Tokens issued by the upstream identity provider during a code exchange.
 #[derive(Default)]
 pub(crate) struct UpstreamTokens {
@@ -86,8 +131,7 @@ pub(crate) async fn complete_exchange<T>(
     mut info: UserInfo,
     provider: &dyn OAuthProvider,
     attempt: &LoginAttempt,
-    audience: Audience,
-    request_idp_token: bool,
+    issuance: Issuance,
     upstream: UpstreamTokens,
 ) -> Result<AccessTokenResponse, HttpError>
 where
@@ -104,7 +148,7 @@ where
     // We must resolve the full caller (including group permissions) rather than checking
     // only the directly assigned user permissions.
     let provide_idp_token =
-        should_provide_idp_token(ctx, request_idp_token, &api_user_info).await?;
+        should_provide_idp_token(ctx, issuance.request_idp_token(), &api_user_info).await?;
 
     // Revoke the upstream tokens whenever they will NOT be returned to the caller.
     // This covers the cases where the tokens were never requested, where the user lacks
@@ -131,7 +175,7 @@ where
             &api_user_provider.id,
             attempt.client_id.into_untyped_uuid(),
             scope,
-            audience,
+            issuance.audience(),
         )
         .await?;
 

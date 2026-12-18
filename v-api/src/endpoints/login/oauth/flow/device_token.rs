@@ -32,7 +32,6 @@ use super::token::{AccessTokenResponse, TokenGrant};
 use crate::context::login::LoginAttemptCode;
 use crate::endpoints::login::UserInfoProvider;
 use crate::{
-    authn::audience::Audience,
     context::{ApiContext, VContext},
     endpoints::login::{LoginError, oauth::OAuthProvider},
     error::ApiError,
@@ -42,7 +41,8 @@ use crate::{
 };
 
 use super::{
-    DEVICE_CODE_GRANT_TYPE, OAuthAuthzCodeExchangeResponse, UpstreamTokens, complete_exchange,
+    DEVICE_CODE_GRANT_TYPE, Issuance, OAuthAuthzCodeExchangeResponse, UpstreamTokens,
+    complete_exchange,
     error::{OAuthErrorCode, OAuthErrorResponse},
     requested_scope, revoke_upstream_tokens, token_response,
 };
@@ -515,8 +515,9 @@ impl DeviceCodeGrant {
                     info,
                     provider,
                     &attempt,
-                    Audience::Api,
-                    false,
+                    Issuance::Api {
+                        request_idp_token: false,
+                    },
                     upstream,
                 )
                 .await?)

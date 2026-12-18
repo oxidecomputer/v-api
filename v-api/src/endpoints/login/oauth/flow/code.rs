@@ -34,7 +34,7 @@ use super::super::{OAuthProvider, OAuthProviderName, OAuthProviderNameParam};
 use super::client_auth::{ClientAuthenticated, ClientCredentials, ClientSecret, PublicClient};
 use super::error::{OAuthErrorCode, OAuthErrorResponse};
 use super::{
-    UpstreamTokens, requested_scope,
+    Issuance, UpstreamTokens, requested_scope,
     token::{AccessTokenResponse, TokenGrant},
     token_response,
 };
@@ -926,10 +926,13 @@ impl AuthorizationCodeGrant {
 
         tracing::debug!("Verified login attempt");
 
-        let audience = granted_audience(
-            ctx.public_url(),
-            attempt.resource.as_deref(),
-            self.request.resource.as_deref(),
+        let issuance = Issuance::new(
+            granted_audience(
+                ctx.public_url(),
+                attempt.resource.as_deref(),
+                self.request.resource.as_deref(),
+            )?,
+            self.request_idp_token,
         )?;
 
         // Atomically claim this login attempt before doing any remote work. This transitions
@@ -963,16 +966,7 @@ impl AuthorizationCodeGrant {
 
         tracing::debug!("Retrieved user information from remote provider");
 
-        Ok(super::complete_exchange(
-            ctx,
-            info,
-            provider,
-            &attempt,
-            audience,
-            self.request_idp_token,
-            upstream,
-        )
-        .await?)
+        Ok(super::complete_exchange(ctx, info, provider, &attempt, issuance, upstream).await?)
     }
 }
 
@@ -1217,7 +1211,7 @@ mod tests {
     use super::super::client_auth::{
         ClientAssertion, ClientSecret, PublicClient, SecretSource, tests::mock_client,
     };
-    use super::super::{UpstreamTokens, complete_exchange};
+    use super::super::{Issuance, UpstreamTokens, complete_exchange};
     use super::{
         AuthorizationCodeRequest, ClientCredentials, CodeExchangeCredentials,
         OAuthAuthzCodeExchangeBody, audience_scope, authorized_audience, authz_code_redirect,
@@ -2285,8 +2279,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            true,
+            Issuance::Api {
+                request_idp_token: true,
+            },
             mock_upstream_tokens(),
         )
         .await
@@ -2315,8 +2310,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            true,
+            Issuance::Api {
+                request_idp_token: true,
+            },
             mock_upstream_tokens(),
         )
         .await
@@ -2351,8 +2347,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            true,
+            Issuance::Api {
+                request_idp_token: true,
+            },
             upstream,
         )
         .await
@@ -2384,8 +2381,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            true,
+            Issuance::Api {
+                request_idp_token: true,
+            },
             mock_upstream_tokens(),
         )
         .await
@@ -2514,8 +2512,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            false,
+            Issuance::Api {
+                request_idp_token: false,
+            },
             UpstreamTokens::default(),
         )
         .await
@@ -2551,8 +2550,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            false,
+            Issuance::Api {
+                request_idp_token: false,
+            },
             mock_upstream_tokens(),
         )
         .await
@@ -2695,8 +2695,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            false,
+            Issuance::Api {
+                request_idp_token: false,
+            },
             UpstreamTokens::default(),
         )
         .await
@@ -2742,8 +2743,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            false,
+            Issuance::Api {
+                request_idp_token: false,
+            },
             UpstreamTokens::default(),
         )
         .await
@@ -2789,8 +2791,9 @@ mod tests {
             info,
             &provider,
             &attempt,
-            Audience::Api,
-            false,
+            Issuance::Api {
+                request_idp_token: false,
+            },
             UpstreamTokens::default(),
         )
         .await
@@ -3143,6 +3146,26 @@ mod tests {
                 granted_audience(public_url, Some(public_url), Some(mcp))
                     .unwrap_err()
                     .error
+            );
+        }
+    }
+
+    /// Identity provider tokens are only issued along with API tokens.
+    #[test]
+    fn idp_tokens_are_only_issued_to_api_logins() {
+        assert_eq!(
+            Issuance::Api {
+                request_idp_token: true
+            },
+            Issuance::new(Audience::Api, true).unwrap()
+        );
+
+        #[cfg(feature = "mcp")]
+        {
+            assert_eq!(Issuance::Mcp, Issuance::new(Audience::Mcp, false).unwrap());
+            assert_eq!(
+                OAuthErrorCode::InvalidRequest,
+                Issuance::new(Audience::Mcp, true).unwrap_err().error
             );
         }
     }
