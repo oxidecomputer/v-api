@@ -29,7 +29,7 @@ use crate::{
     OAuthClientAssertion, OAuthClientId, OAuthClientKey, OAuthClientKeyId, OAuthClientRedirectUri,
     OAuthClientSecret, OAuthRedirectUriId, OAuthSecretId, ServiceAccount, ServiceAccountToken,
     ServiceAccountTokenId, UserContactEmailId, UserId, UserProviderId,
-    schema_ext::{LoginAttemptState, MagicLinkAttemptState},
+    schema_ext::{LoginAttemptState, MagicLinkAttemptState, MapperEventKind},
 };
 
 pub mod postgres;
@@ -632,6 +632,7 @@ pub struct MapperEventFilter {
     pub id: Option<Vec<TypedUuid<MapperEventId>>>,
     pub mapper_id: Option<Vec<TypedUuid<MapperId>>>,
     pub source: Option<MapperSource>,
+    pub event: Option<MapperEventKind>,
 }
 
 impl MapperEventFilter {
@@ -642,6 +643,11 @@ impl MapperEventFilter {
 
     pub fn source(mut self, source: Option<MapperSource>) -> Self {
         self.source = source;
+        self
+    }
+
+    pub fn event(mut self, event: Option<MapperEventKind>) -> Self {
+        self.event = event;
         self
     }
 }

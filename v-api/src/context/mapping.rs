@@ -9,9 +9,9 @@ use std::{
     sync::Arc,
 };
 use v_model::{
-    AccessGroup, AccessGroupId, Mapper, MapperEvent, MapperId, MapperSource, NewMapper,
-    NewMapperEvent, UserId,
-    permissions::Caller,
+    AccessGroup, AccessGroupId, Mapper, MapperId, MapperSource, NewMapper, NewMapperEvent, UserId,
+    permissions::{Caller, Principal},
+    schema_ext::MapperEventKind,
     storage::{ListPagination, MapperEventStore, MapperFilter, MapperStore, StoreError},
 };
 
@@ -151,6 +151,15 @@ where
                 )
                 .await
                 .map_err(ResourceError::from)?;
+
+                self.record_mapper_event(
+                    &mapper,
+                    MapperEventKind::Created,
+                    None,
+                    Some(caller.principal),
+                )
+                .await;
+
                 Ok(mapper)
             }
         }
@@ -244,7 +253,15 @@ where
         id: &TypedUuid<MapperId>,
     ) -> ResourceResult<Mapper, StoreError> {
         if caller.can(&VPermission::ManageMapper(*id).into()) {
-            MapperStore::delete(&*self.storage, id).await.optional()
+            let mapper = MapperStore::delete(&*self.storage, id).await.optional()?;
+            self.record_mapper_event(
+                &mapper,
+                MapperEventKind::Revoked,
+                None,
+                Some(caller.principal),
+            )
+            .await;
+            Ok(mapper)
         } else {
             resource_restricted()
         }
@@ -317,15 +334,14 @@ where
                 };
 
                 if apply {
-                    // Record the mapper event for audit purposes.
                     // TODO: This should hook into an audit log feature
-                    if let Err(err) = self.record_mapper_event(&mapper, user_id).await {
-                        tracing::warn!(
-                            ?err,
-                            mapper_name = ?mapper.name,
-                            "Failed to record mapper event"
-                        );
-                    }
+                    self.record_mapper_event(
+                        &mapper,
+                        MapperEventKind::Activated,
+                        Some(user_id),
+                        None,
+                    )
+                    .await;
 
                     mapped_groups.append(&mut groups);
                 }
@@ -350,21 +366,29 @@ where
             .map(|_| ())
     }
 
+    /// Records an event for audit purposes. A failure is logged and does not fail the change
+    /// that was recorded, which has already been made.
     async fn record_mapper_event(
         &self,
         mapper: &Mapper,
-        user_id: TypedUuid<UserId>,
-    ) -> Result<MapperEvent, StoreError> {
-        let event = NewMapperEvent {
+        event: MapperEventKind,
+        user_id: Option<TypedUuid<UserId>>,
+        actor: Option<Principal>,
+    ) {
+        let new_event = NewMapperEvent {
             id: TypedUuid::new_v4(),
             mapper_id: mapper.id,
             mapper_name: mapper.name.clone(),
+            event,
             user_id,
+            actor,
             rule: mapper.rule.clone(),
             source: mapper.source,
         };
 
-        MapperEventStore::record(&*self.storage, &event).await
+        if let Err(err) = MapperEventStore::record(&*self.storage, &new_event).await {
+            tracing::warn!(?err, mapper_name = ?mapper.name, ?event, "Failed to record mapper event");
+        }
     }
 }
 
@@ -375,9 +399,10 @@ mod tests {
     use serde_json::json;
     use std::{collections::BTreeSet, sync::Arc};
     use v_model::{
-        AccessGroup, AccessGroupSource, Mapper, MapperEvent, MapperSource, NewMapper,
-        permissions::{Caller, Permissions},
-        storage::{MockMapperEventStore, MockMapperStore},
+        AccessGroup, AccessGroupSource, Mapper, MapperSource, NewMapper,
+        permissions::{Caller, Permissions, Principal},
+        schema_ext::MapperEventKind,
+        storage::{MockMapperEventStore, MockMapperStore, StoreError},
     };
 
     use async_trait::async_trait;
@@ -385,7 +410,7 @@ mod tests {
 
     use super::{AddMapperError, MappingContext};
     use crate::{
-        context::test_mocks::MockStorage,
+        context::test_mocks::{MockStorage, recording_event_store},
         endpoints::login::{ExternalUserId, UserInfo, oauth::OAuthProviderName},
         mapper::{DefaultMappingEngine, IdentityResolver, IdentityResolverError, ResolvedIdentity},
         permissions::VPermission,
@@ -426,6 +451,7 @@ mod tests {
 
         let mut storage = MockStorage::new();
         storage.mapper_store = Some(Arc::new(mapper_store));
+        storage.mapper_event_store = Some(Arc::new(recording_event_store()));
 
         let mut mapping = MappingContext::new(Arc::new(storage));
         mapping.set_engine(Some(Arc::new(DefaultMappingEngine)));
@@ -702,22 +728,9 @@ mod tests {
 
         let mut mapper_store = MockMapperStore::new();
         mapper_store.expect_list().returning(|_, _| Ok(vec![]));
-        let mut event_store = MockMapperEventStore::new();
-        event_store.expect_record().returning(|event| {
-            Ok(MapperEvent {
-                id: event.id,
-                mapper_id: event.mapper_id,
-                mapper_name: event.mapper_name.clone(),
-                user_id: event.user_id,
-                rule: event.rule.clone(),
-                source: event.source,
-                created_at: Utc::now(),
-            })
-        });
-
         let mut storage = MockStorage::new();
         storage.mapper_store = Some(Arc::new(mapper_store));
-        storage.mapper_event_store = Some(Arc::new(event_store));
+        storage.mapper_event_store = Some(Arc::new(recording_event_store()));
 
         let mut mapping = MappingContext::new(Arc::new(storage));
         mapping.set_engine(Some(Arc::new(DefaultMappingEngine)));
@@ -795,5 +808,91 @@ mod tests {
                 "{rule}"
             );
         }
+    }
+
+    fn principal_event_store(event: MapperEventKind, principal: Principal) -> MockMapperEventStore {
+        let mut store = MockMapperEventStore::new();
+        store
+            .expect_record()
+            .withf(move |new| {
+                new.event == event && new.actor == Some(principal) && new.user_id.is_none()
+            })
+            .times(1)
+            .returning(|_| Err(StoreError::Unknown));
+        store
+    }
+
+    /// Creating a mapper records who created it. A failure to record does not fail the creation.
+    #[tokio::test]
+    async fn creating_a_mapper_records_the_creator() {
+        let engineering = group("engineering");
+        let visible = vec![engineering.clone()];
+        let caller = mapper_admin(&engineering);
+
+        let mut mapper_store = MockMapperStore::new();
+        mapper_store.expect_upsert().returning(|mapper| {
+            Ok(Mapper {
+                id: mapper.id,
+                name: mapper.name.clone(),
+                rule: mapper.rule.clone(),
+                activations: mapper.activations,
+                max_activations: mapper.max_activations,
+                expires_at: mapper.expires_at,
+                source: MapperSource::Dynamic,
+                depleted_at: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                deleted_at: None,
+            })
+        });
+        let mut storage = MockStorage::new();
+        storage.mapper_store = Some(Arc::new(mapper_store));
+        storage.mapper_event_store = Some(Arc::new(principal_event_store(
+            MapperEventKind::Created,
+            caller.principal,
+        )));
+
+        let mut mapping = MappingContext::new(Arc::new(storage));
+        mapping.set_engine(Some(Arc::new(DefaultMappingEngine)));
+
+        assert!(
+            mapping
+                .add_mapper(&caller, &visible, &mapper(vec!["engineering"]))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Deleting a mapper records who revoked it
+    #[tokio::test]
+    async fn deleting_a_mapper_records_the_revoker() {
+        let id = TypedUuid::new_v4();
+        let caller = caller_with(vec![VPermission::ManageMapper(id)]);
+
+        let mut mapper_store = MockMapperStore::new();
+        mapper_store.expect_delete().returning(|id| {
+            Ok(Some(Mapper {
+                id: *id,
+                name: "removed".to_string(),
+                rule: json!({ "rule": "default", "groups": [] }),
+                activations: None,
+                max_activations: None,
+                expires_at: None,
+                source: MapperSource::Dynamic,
+                depleted_at: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                deleted_at: Some(Utc::now()),
+            }))
+        });
+        let mut storage = MockStorage::new();
+        storage.mapper_store = Some(Arc::new(mapper_store));
+        storage.mapper_event_store = Some(Arc::new(principal_event_store(
+            MapperEventKind::Revoked,
+            caller.principal,
+        )));
+
+        let mapping = MappingContext::<VPermission>::new(Arc::new(storage));
+        assert_eq!(id, mapping.remove_mapper(&caller, &id).await.unwrap().id);
     }
 }

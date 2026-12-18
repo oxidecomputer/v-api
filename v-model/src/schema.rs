@@ -178,10 +178,13 @@ diesel::table! {
         id -> Uuid,
         mapper_id -> Uuid,
         mapper_name -> Varchar,
-        user_id -> Uuid,
+        user_id -> Nullable<Uuid>,
         rule -> Jsonb,
         source -> Varchar,
         created_at -> Timestamptz,
+        event -> Varchar,
+        actor_kind -> Nullable<Varchar>,
+        actor_id -> Nullable<Uuid>,
     }
 }
 
