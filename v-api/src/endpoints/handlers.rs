@@ -32,7 +32,9 @@ mod macros {
                 },
                 group::{
                     add_group_permission_op, create_group_op, delete_group_op, get_groups_op,
-                    remove_group_permission_op, AccessGroupPath,
+                    grant_group_membership_op, list_group_invites_op, remove_group_permission_op,
+                    revoke_group_invite_op, AccessGroupPath, GrantGroupMembershipBody,
+                    GroupInvitePath,
                     AccessGroupPermissionParams, AccessGroupUpdateParams,
                 },
                 login::{
@@ -781,6 +783,46 @@ mod macros {
                 list_api_users_for_group_op(&rqctx, path.into_inner()).await
             }
 
+            /// Grant group membership to an email address
+            ///
+            /// Adds the existing users with the email to the group. If none exist yet, invites the
+            /// first user to log in with it.
+            #[endpoint {
+                method = POST,
+                path = "/group-membership/{group_id}",
+            }]
+            pub async fn grant_group_membership(
+                rqctx: RequestContext<$context_type>,
+                path: Path<AccessGroupPath>,
+                body: TypedBody<GrantGroupMembershipBody>,
+            ) -> Result<HttpResponseOk<v_api::GroupMembershipGrant>, HttpError> {
+                grant_group_membership_op(&rqctx, path.into_inner(), body.into_inner()).await
+            }
+
+            /// List the pending invites to a group
+            #[endpoint {
+                method = GET,
+                path = "/group-membership/{group_id}/invites",
+            }]
+            pub async fn list_group_invites(
+                rqctx: RequestContext<$context_type>,
+                path: Path<AccessGroupPath>,
+            ) -> Result<HttpResponseOk<Vec<v_api::GroupInvite>>, HttpError> {
+                list_group_invites_op(&rqctx, path.into_inner()).await
+            }
+
+            /// Revoke a pending invite to a group
+            #[endpoint {
+                method = DELETE,
+                path = "/group-membership/{group_id}/invites/{invite_id}",
+            }]
+            pub async fn revoke_group_invite(
+                rqctx: RequestContext<$context_type>,
+                path: Path<GroupInvitePath>,
+            ) -> Result<HttpResponseOk<v_api::GroupInvite>, HttpError> {
+                revoke_group_invite_op(&rqctx, path.into_inner()).await
+            }
+
             // MAPPERS
 
             /// List all mappers
@@ -872,6 +914,12 @@ mod macros {
             $api.register(remove_api_user_from_group)
                 .expect("Failed to register endpoint");
             $api.register(get_group_members)
+                .expect("Failed to register endpoint");
+            $api.register(grant_group_membership)
+                .expect("Failed to register endpoint");
+            $api.register(list_group_invites)
+                .expect("Failed to register endpoint");
+            $api.register(revoke_group_invite)
                 .expect("Failed to register endpoint");
             $api.register(link_provider)
                 .expect("Failed to register endpoint");

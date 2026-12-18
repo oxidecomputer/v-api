@@ -29,7 +29,7 @@ use crate::{
     OAuthClientAssertion, OAuthClientId, OAuthClientKey, OAuthClientKeyId, OAuthClientRedirectUri,
     OAuthClientSecret, OAuthRedirectUriId, OAuthSecretId, ServiceAccount, ServiceAccountToken,
     ServiceAccountTokenId, UserContactEmailId, UserId, UserProviderId,
-    schema_ext::{LoginAttemptState, MagicLinkAttemptState, MapperEventKind},
+    schema_ext::{LoginAttemptState, MagicLinkAttemptState, MapperEventKind, MapperKind},
 };
 
 pub mod postgres;
@@ -578,6 +578,8 @@ pub struct MapperFilter {
     pub depleted: bool,
     pub expired: bool,
     pub deleted: bool,
+    pub kind: Option<MapperKind>,
+    pub group_id: Option<Vec<TypedUuid<AccessGroupId>>>,
 }
 
 impl MapperFilter {
@@ -598,6 +600,16 @@ impl MapperFilter {
 
     pub fn expired(mut self, expired: bool) -> Self {
         self.expired = expired;
+        self
+    }
+
+    pub fn kind(mut self, kind: Option<MapperKind>) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn group_id(mut self, group_id: Option<Vec<TypedUuid<AccessGroupId>>>) -> Self {
+        self.group_id = group_id;
         self
     }
 

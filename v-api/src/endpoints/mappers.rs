@@ -14,6 +14,7 @@ use tracing::instrument;
 use v_model::{
     Mapper, MapperId, NewMapper,
     permissions::{AsScope, Permission, PermissionStorage},
+    schema_ext::MapperKind,
     storage::AccessGroupFilter,
 };
 
@@ -91,6 +92,8 @@ where
                 activations: body.max_activations.map(|_| 0),
                 max_activations: body.max_activations,
                 expires_at: body.expires_at,
+                kind: MapperKind::Rule,
+                group_id: None,
             },
         )
         .await
