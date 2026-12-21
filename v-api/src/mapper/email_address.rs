@@ -61,6 +61,32 @@ impl MapperRule for EmailAddressMapper {
     async fn matches(&self, user: &UserInfo) -> bool {
         user.verified_emails
             .iter()
-            .any(|email| email == &self.email)
+            .any(|email| email.to_lowercase() == self.email.to_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmailAddressMapper, EmailAddressMapperData};
+    use crate::{
+        endpoints::login::{ExternalUserId, UserInfo},
+        mapper::MapperRule,
+    };
+
+    #[tokio::test]
+    async fn test_matches_ignoring_case() {
+        let mapper = EmailAddressMapper::new(EmailAddressMapperData {
+            email: "bob@example.com".to_string(),
+            groups: vec![],
+        });
+        let user = |email: &str| UserInfo {
+            external_id: ExternalUserId::Google("1".to_string()),
+            verified_emails: vec![email.to_string()],
+            display_name: None,
+            idp_token: None,
+        };
+
+        assert!(mapper.matches(&user("Bob@Example.COM")).await);
+        assert!(!mapper.matches(&user("alice@example.com")).await);
     }
 }
