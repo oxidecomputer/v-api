@@ -16,19 +16,21 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, Sub};
 use uuid::Uuid;
 use v_model::{
-    NewAccessGroup, NewApiKey, NewApiUser, NewApiUserProvider, NewLoginAttempt, NewMagicLink,
-    NewMagicLinkAttempt, NewMapper, NewOAuthClient, NewOAuthClientAssertion, NewOAuthClientKey,
-    NewServiceAccount, NewServiceAccountToken, OAuthClientId, UserId,
+    MapperSource, NewAccessGroup, NewApiKey, NewApiUser, NewApiUserProvider, NewLoginAttempt,
+    NewMagicLink, NewMagicLinkAttempt, NewMapper, NewMapperEvent, NewOAuthClient,
+    NewOAuthClientAssertion, NewOAuthClientKey, NewServiceAccount, NewServiceAccountToken,
+    OAuthClientId, UserId,
     jwk::PublicJwk,
     migrations::run_migrations_quiet,
-    schema_ext::{LoginAttemptState, MagicLinkAttemptState},
+    permissions::Principal,
+    schema_ext::{LoginAttemptState, MagicLinkAttemptState, MapperEventKind},
     storage::{
         AccessGroupStore, ApiKeyFilter, ApiKeyStore, ApiUserFilter, ApiUserProviderFilter,
         ApiUserProviderStore, ApiUserStore, ListPagination, LoginAttemptStore,
-        MagicLinkAttemptStore, MagicLinkStore, MapperFilter, MapperStore,
-        OAuthClientAssertionStore, OAuthClientKeyFilter, OAuthClientKeyStore, OAuthClientStore,
-        ServiceAccountStore, ServiceAccountTokenFilter, ServiceAccountTokenStore, StoreError,
-        postgres::PostgresStore,
+        MagicLinkAttemptStore, MagicLinkStore, MapperEventFilter, MapperEventStore, MapperFilter,
+        MapperStore, OAuthClientAssertionStore, OAuthClientKeyFilter, OAuthClientKeyStore,
+        OAuthClientStore, ServiceAccountStore, ServiceAccountTokenFilter, ServiceAccountTokenStore,
+        StoreError, postgres::PostgresStore,
     },
 };
 
@@ -722,6 +724,59 @@ async fn test_mapper_expiration() {
             .activations
     );
     assert!(MapperStore::upsert(&store, &expired).await.is_err());
+}
+
+// Events record who created and revoked a mapper, and who it mapped. Activations need a user.
+#[tokio::test]
+async fn test_mapper_event_kinds() {
+    let db = TestDb::new("test_mapper_event_kinds");
+    let store = PostgresStore::new(&db.url()).await.unwrap();
+
+    let mapper_id = TypedUuid::new_v4();
+    let event = |event, user_id, actor| NewMapperEvent {
+        id: TypedUuid::new_v4(),
+        mapper_id,
+        mapper_name: "audited".to_string(),
+        event,
+        user_id,
+        actor,
+        rule: serde_json::json!({ "rule": "default" }),
+        source: MapperSource::Dynamic,
+    };
+
+    let creator = Principal::User(TypedUuid::new_v4());
+    let revoker = Principal::ServiceAccount(TypedUuid::new_v4());
+    let mapped = TypedUuid::new_v4();
+
+    for new in [
+        event(MapperEventKind::Created, None, Some(creator)),
+        event(MapperEventKind::Activated, Some(mapped), None),
+        event(MapperEventKind::Revoked, None, Some(revoker)),
+    ] {
+        let recorded = MapperEventStore::record(&store, &new).await.unwrap();
+        assert_eq!(new.event, recorded.event);
+        assert_eq!(new.user_id, recorded.user_id);
+        assert_eq!(new.actor, recorded.actor);
+    }
+
+    // An activation must name the user that was mapped
+    assert!(
+        MapperEventStore::record(&store, &event(MapperEventKind::Activated, None, None))
+            .await
+            .is_err()
+    );
+
+    let created = MapperEventStore::list(
+        &store,
+        MapperEventFilter::default()
+            .mapper_id(Some(vec![mapper_id]))
+            .event(Some(MapperEventKind::Created)),
+        &ListPagination::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(1, created.len());
+    assert_eq!(Some(creator), created[0].actor);
 }
 
 async fn create_user(store: &PostgresStore) -> TypedUuid<UserId> {

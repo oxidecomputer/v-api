@@ -18,10 +18,11 @@ use diesel::{
     serialize::{self, Output, ToSql},
     sql_types::Jsonb,
 };
-use newtype_uuid::TypedUuid;
+use newtype_uuid::{GenericUuid, TypedUuid};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{ApiUser, OAuthClientId, UserId};
 
@@ -37,12 +38,38 @@ impl<T> Permission for T where
 pub type ArcMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
 /// Who a caller is acting as
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum Principal {
     /// A person, signed in through a login provider or acting through one of their API keys
     User(TypedUuid<UserId>),
     /// An OAuth client acting as itself through client credentials
     ServiceAccount(TypedUuid<OAuthClientId>),
+}
+
+impl Principal {
+    /// The stored form of the principal's kind
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Principal::User(_) => "user",
+            Principal::ServiceAccount(_) => "service_account",
+        }
+    }
+
+    pub(crate) fn id(&self) -> Uuid {
+        match self {
+            Principal::User(id) => id.into_untyped_uuid(),
+            Principal::ServiceAccount(id) => id.into_untyped_uuid(),
+        }
+    }
+
+    pub(crate) fn from_parts(kind: &str, id: Uuid) -> Option<Self> {
+        match kind {
+            "user" => Some(Principal::User(TypedUuid::from_untyped_uuid(id))),
+            "service_account" => Some(Principal::ServiceAccount(TypedUuid::from_untyped_uuid(id))),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

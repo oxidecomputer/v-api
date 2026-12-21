@@ -18,8 +18,8 @@ use crate::{
         oauth_client, oauth_client_assertion, oauth_client_key, oauth_client_redirect_uri,
         oauth_client_secret, service_account, service_account_token,
     },
-    schema_ext::MapperSource,
     schema_ext::{LoginAttemptState, MagicLinkAttemptState},
+    schema_ext::{MapperEventKind, MapperSource},
 };
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]
@@ -256,10 +256,13 @@ pub struct MapperEventModel {
     pub id: Uuid,
     pub mapper_id: Uuid,
     pub mapper_name: String,
-    pub user_id: Uuid,
+    pub user_id: Option<Uuid>,
     pub rule: Value,
     pub source: MapperSource,
     pub created_at: DateTime<Utc>,
+    pub event: MapperEventKind,
+    pub actor_kind: Option<String>,
+    pub actor_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]
