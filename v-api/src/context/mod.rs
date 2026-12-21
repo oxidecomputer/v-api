@@ -899,6 +899,8 @@ pub enum VContextBuilderError {
     ConflictingGroupName(String),
     #[error("Duplicate preset group name {0}")]
     DuplicateGroupName(String),
+    #[error("Preset group {group} has an unsupported permission {permission}")]
+    UnsupportedGroupPermission { group: String, permission: String },
     #[error("Duplicate mapper rule")]
     DuplicateMapperRule(String),
     #[error("Invalid mapper rule")]
@@ -1188,6 +1190,17 @@ where
                 return Err(VContextBuilderError::DuplicateGroupName(
                     duplicates.first().unwrap().to_string(),
                 ));
+            }
+
+            // Configuration naming a permission that no longer exists is outdated
+            for group in &preset_groups {
+                if let Some(permission) = group.permissions.iter().find(|p| p.is_unsupported()) {
+                    return Err(VContextBuilderError::UnsupportedGroupPermission {
+                        group: group.name.clone(),
+                        permission: serde_json::to_string(permission)
+                            .unwrap_or_else(|_| format!("{permission:?}")),
+                    });
+                }
             }
 
             // Creating a dynamic group with the name of a preset group is rejected, but a
@@ -2111,6 +2124,36 @@ mod tests {
             Err(VContextBuilderError::DuplicateGroupName(name)) => assert_eq!("admins", name),
             other => panic!(
                 "Expected to receive VContextBuilderError::DuplicateGroupName error. Instead found {:?}",
+                other.map(|_| ())
+            ),
+        }
+    }
+
+    /// A preset group naming a permission that no longer exists is outdated configuration
+    #[tokio::test]
+    async fn test_preset_group_with_unsupported_permission_is_rejected() {
+        let MockKey { signer, verifier } = mock_key("test");
+        let permissions: Permissions<VPermission> =
+            serde_json::from_value(serde_json::json!(["CreateGroup", "CreateMapper"])).unwrap();
+
+        let builder = VContextBuilder::<VPermission>::new()
+            .with_public_url("https://test_public_url".to_string())
+            .with_storage(Arc::new(MockStorage::new()))
+            .with_keys(vec![signer, verifier])
+            .with_groups(vec![PresetGroupConfig {
+                name: "admins".to_string(),
+                permissions,
+            }]);
+        #[cfg(feature = "sagas")]
+        let builder = builder.with_saga_backend(TypedUuid::new_v4(), None);
+
+        match builder.build().await {
+            Err(VContextBuilderError::UnsupportedGroupPermission { group, permission }) => {
+                assert_eq!("admins", group);
+                assert_eq!("\"CreateMapper\"", permission);
+            }
+            other => panic!(
+                "Expected to receive VContextBuilderError::UnsupportedGroupPermission error. Instead found {:?}",
                 other.map(|_| ())
             ),
         }

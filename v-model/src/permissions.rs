@@ -424,6 +424,11 @@ pub trait PermissionStorage {
     {
         None
     }
+
+    /// Returns true for a value that did not match any known permission when it was read.
+    fn is_unsupported(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -468,7 +468,9 @@ fn from_system_permission_tokens(
                         VPermission::ManageGroupMembershipsAssigned => Self::ManageGroupMembershipsAssigned,
                         VPermission::ManageGroupMembershipsAll => Self::ManageGroupMembershipsAll,
 
-                        VPermission::CreateMapper => Self::CreateMapper,
+                        VPermission::CreateGroupMapper(inner) => Self::CreateGroupMapper(inner),
+                        VPermission::CreateGroupMappers(inner) => Self::CreateGroupMappers(inner),
+                        VPermission::CreateGroupMappersAll => Self::CreateGroupMappersAll,
                         VPermission::GetMappersAll => Self::GetMappersAll,
                         VPermission::ManageMapper(inner) => Self::ManageMapper(inner),
                         VPermission::ManageMappers(inner) => Self::ManageMappers(inner),
@@ -723,8 +725,23 @@ fn system_permission_tokens() -> TokenStream {
             )]
             ManageGroupMembershipsAll,
 
-            #[v_api(scope(to = "mapper:w", from = "mapper:w"))]
-            CreateMapper,
+            #[v_api(
+                contract(kind = append, variant = CreateGroupMappers),
+                scope(to = "mapper:w")
+            )]
+            CreateGroupMapper(newtype_uuid::TypedUuid<v_model::AccessGroupId>),
+            #[v_api(
+                contract(kind = extend, variant = CreateGroupMappers),
+                expand(kind = iter, variant = CreateGroupMapper),
+                scope(to = "mapper:w")
+            )]
+            CreateGroupMappers(BTreeSet<newtype_uuid::TypedUuid<v_model::AccessGroupId>>),
+            #[v_api(
+                implies(variant = CreateGroupMapper),
+                implies(variant = CreateGroupMappers),
+                scope(to = "mapper:w", from = "mapper:w")
+            )]
+            CreateGroupMappersAll,
             #[v_api(scope(to = "mapper:r", from = "mapper:r"))]
             GetMappersAll,
             #[v_api(
@@ -965,6 +982,10 @@ fn permission_storage_trait_tokens(
             #expand_tokens
             #expand_value_tokens
             #implies_tokens
+
+            fn is_unsupported(&self) -> bool {
+                matches!(self, #permission_type::Unsupported(_))
+            }
         }
     }
 }
