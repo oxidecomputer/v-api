@@ -1,0 +1,1 @@
+DROP INDEX api_user_provider_lower_provider_id_idx;

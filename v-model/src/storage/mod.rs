@@ -218,6 +218,8 @@ pub struct ApiUserProviderFilter {
     pub api_user_id: Option<Vec<TypedUuid<UserId>>>,
     pub provider: Option<Vec<String>>,
     pub provider_id: Option<Vec<String>>,
+    /// Match `provider_id` ignoring case, for providers whose ids are emails
+    pub provider_id_ignore_case: bool,
     pub email: Option<Vec<String>>,
     pub deleted: bool,
 }

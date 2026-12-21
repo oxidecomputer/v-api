@@ -49,7 +49,7 @@ use crate::{
     },
     config::{ClientCredentialsConfig, JwtConfig, ResolvedAsymmetricKey},
     endpoints::login::{
-        UserInfo,
+        ExternalUserId, UserInfo,
         oauth::{
             ClientType, OAuthProvider, OAuthProviderError, OAuthProviderFn, OAuthProviderName,
         },
@@ -571,26 +571,49 @@ where
         }
     }
 
+    /// Ignoring case can match several providers that were registered before ids were compared
+    /// ignoring case. The one whose id matches exactly is the one that has been logged in to.
+    fn exact_provider_if_ambiguous(
+        id: &str,
+        providers: Vec<ApiUserProvider>,
+    ) -> Vec<ApiUserProvider> {
+        if providers.len() > 1 {
+            let exact = providers
+                .iter()
+                .filter(|provider| provider.provider_id == id)
+                .cloned()
+                .collect::<Vec<_>>();
+            if exact.len() == 1 {
+                return exact;
+            }
+        }
+        providers
+    }
+
     #[instrument(skip(self, info), fields(info.external_id))]
     pub async fn register_api_user(
         &self,
         caller: &Caller<T>,
         info: UserInfo,
     ) -> ResourceResult<(ApiUserInfo<T>, ApiUserProvider), ApiError> {
-        // Check if we have seen this identity before
+        // Check if we have seen this identity before. Magic link ids are emails, so they match
+        // ignoring case.
         let filter = ApiUserProviderFilter {
             provider: Some(vec![info.external_id.provider().to_string()]),
             provider_id: Some(vec![info.external_id.id().to_string()]),
+            provider_id_ignore_case: matches!(info.external_id, ExternalUserId::MagicLink(_)),
             ..Default::default()
         };
 
         tracing::info!("Check for existing users matching the requested external id");
 
-        let api_user_providers = self
-            .user
-            .list_api_user_provider(caller, filter, &ListPagination::latest())
-            .await
-            .inner_err_into()?;
+        let api_user_providers = Self::exact_provider_if_ambiguous(
+            info.external_id.id(),
+            self.user
+                .list_api_user_provider(caller, filter, &ListPagination::unlimited())
+                .await
+                .inner_err_into()?,
+        );
 
         // Determine the user_id upfront so we can pass it to
         // get_mapped_fields for event recording. For new users we
@@ -2323,6 +2346,45 @@ mod tests {
             "a link was completed by a user other than the target; provider = {:?}",
             result,
         );
+    }
+
+    /// Providers that differ only in case predate case insensitive ids. The exact match is the
+    /// one that has been logged in to.
+    #[test]
+    fn test_exact_provider_chosen_when_ambiguous() {
+        let provider = |provider_id: &str| ApiUserProvider {
+            id: TypedUuid::new_v4(),
+            user_id: TypedUuid::new_v4(),
+            provider: "magic-link".to_string(),
+            provider_id: provider_id.to_string(),
+            emails: vec![],
+            display_names: vec![],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+        };
+        let upper = provider("Bob@Example.com");
+        let lower = provider("bob@example.com");
+
+        let chosen = VContext::<VPermission>::exact_provider_if_ambiguous(
+            "bob@example.com",
+            vec![upper.clone(), lower.clone()],
+        );
+        assert_eq!(vec![lower.clone()], chosen);
+
+        // A single match is used whatever its case
+        let chosen = VContext::<VPermission>::exact_provider_if_ambiguous(
+            "BOB@example.com",
+            vec![upper.clone()],
+        );
+        assert_eq!(vec![upper.clone()], chosen);
+
+        // Without an exact match the ambiguity is left for the caller to refuse
+        let chosen = VContext::<VPermission>::exact_provider_if_ambiguous(
+            "BOB@EXAMPLE.COM",
+            vec![upper.clone(), lower.clone()],
+        );
+        assert_eq!(2, chosen.len());
     }
 }
 

@@ -169,7 +169,7 @@ async fn test_provider_email_lookup_ignores_case() {
             id: TypedUuid::new_v4(),
             user_id: user.user.id,
             provider: "google".to_string(),
-            provider_id: "1".to_string(),
+            provider_id: "id".to_string(),
             emails: vec!["Bob@Example.com".to_string()],
             display_names: vec![],
         },
@@ -204,6 +204,23 @@ async fn test_provider_email_lookup_ignores_case() {
         .await
         .unwrap();
         assert_eq!(1, users.len(), "{email}");
+    }
+
+    // Provider ids match ignoring case only when asked
+    for (ignore_case, expected) in [(true, 1), (false, 0)] {
+        let providers = ApiUserProviderStore::list(
+            &store,
+            ApiUserProviderFilter {
+                provider: Some(vec!["google".to_string()]),
+                provider_id: Some(vec!["ID".to_string()]),
+                provider_id_ignore_case: ignore_case,
+                ..Default::default()
+            },
+            &ListPagination::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expected, providers.len(), "ignore_case: {ignore_case}");
     }
 
     let providers = ApiUserProviderStore::list(

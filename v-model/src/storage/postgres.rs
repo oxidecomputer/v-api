@@ -61,6 +61,10 @@ use super::{
 };
 
 diesel::define_sql_function! {
+    fn lower(value: diesel::sql_types::Text) -> diesel::sql_types::Text;
+}
+
+diesel::define_sql_function! {
     /// Lowercases each email. Matches the expression index on provider emails.
     fn lower_emails(
         emails: diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
@@ -510,6 +514,7 @@ impl ApiUserProviderStore for PostgresStore {
                 api_user_id: None,
                 provider: None,
                 provider_id: None,
+                provider_id_ignore_case: false,
                 email: None,
                 deleted,
             },
@@ -531,6 +536,7 @@ impl ApiUserProviderStore for PostgresStore {
             api_user_id,
             provider,
             provider_id,
+            provider_id_ignore_case,
             email,
             deleted,
         } = filter;
@@ -554,7 +560,13 @@ impl ApiUserProviderStore for PostgresStore {
         }
 
         if let Some(provider_id) = provider_id {
-            query = query.filter(api_user_provider::provider_id.eq_any(provider_id));
+            if provider_id_ignore_case {
+                query = query.filter(
+                    lower(api_user_provider::provider_id).eq_any(lowercase_all(provider_id)),
+                );
+            } else {
+                query = query.filter(api_user_provider::provider_id.eq_any(provider_id));
+            }
         }
 
         if let Some(email) = email {
