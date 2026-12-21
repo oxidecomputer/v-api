@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{Duration, TimeDelta, Utc};
+use chrono::{DateTime, Duration, SubsecRound, TimeDelta, Utc};
 use diesel::{
     PgConnection, RunQueryDsl,
     r2d2::{ConnectionManager, ManageConnection},
@@ -25,9 +25,10 @@ use v_model::{
     storage::{
         AccessGroupStore, ApiKeyFilter, ApiKeyStore, ApiUserFilter, ApiUserProviderFilter,
         ApiUserProviderStore, ApiUserStore, ListPagination, LoginAttemptStore,
-        MagicLinkAttemptStore, MagicLinkStore, MapperStore, OAuthClientAssertionStore,
-        OAuthClientKeyFilter, OAuthClientKeyStore, OAuthClientStore, ServiceAccountStore,
-        ServiceAccountTokenFilter, ServiceAccountTokenStore, StoreError, postgres::PostgresStore,
+        MagicLinkAttemptStore, MagicLinkStore, MapperFilter, MapperStore,
+        OAuthClientAssertionStore, OAuthClientKeyFilter, OAuthClientKeyStore, OAuthClientStore,
+        ServiceAccountStore, ServiceAccountTokenFilter, ServiceAccountTokenStore, StoreError,
+        postgres::PostgresStore,
     },
 };
 
@@ -613,6 +614,7 @@ async fn test_mapper_activation_limit() {
         rule: serde_json::json!({ "rule": "default" }),
         activations: Some(0),
         max_activations: Some(1),
+        expires_at: None,
     };
 
     let created = MapperStore::upsert(&store, &seed).await.unwrap();
@@ -643,6 +645,7 @@ async fn test_mapper_activation_limit() {
         rule: serde_json::json!({ "rule": "default" }),
         activations: Some(0),
         max_activations: Some(1),
+        expires_at: None,
     };
     MapperStore::upsert(&store, &race_seed).await.unwrap();
 
@@ -669,6 +672,56 @@ async fn test_mapper_activation_limit() {
         .unwrap();
     assert_eq!(final_mapper.activations, Some(1));
     assert!(final_mapper.depleted_at.is_some());
+}
+
+// An expired mapper is not listed as active and can not be activated, even by a caller that read
+// it before it expired
+#[tokio::test]
+async fn test_mapper_expiration() {
+    let db = TestDb::new("test_mapper_expiration");
+    let store = PostgresStore::new(&db.url()).await.unwrap();
+
+    let mapper = |expires_at: DateTime<Utc>| NewMapper {
+        id: TypedUuid::new_v4(),
+        name: format!("expiring-{}", Uuid::new_v4()),
+        rule: serde_json::json!({ "rule": "default" }),
+        activations: Some(0),
+        max_activations: Some(2),
+        // Postgres stores microseconds
+        expires_at: Some(expires_at.trunc_subsecs(6)),
+    };
+    let live = mapper(Utc::now() + TimeDelta::try_hours(1).unwrap());
+    let expired = mapper(Utc::now() - TimeDelta::try_hours(1).unwrap());
+
+    let created = MapperStore::upsert(&store, &live).await.unwrap();
+    assert_eq!(live.expires_at, created.expires_at);
+    MapperStore::upsert(&store, &expired).await.unwrap();
+
+    let active = MapperStore::list(&store, MapperFilter::default(), &ListPagination::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        vec![live.id],
+        active.iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+
+    let all = MapperStore::list(
+        &store,
+        MapperFilter::default().expired(true),
+        &ListPagination::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(2, all.len());
+
+    assert_eq!(
+        Some(1),
+        MapperStore::upsert(&store, &live)
+            .await
+            .unwrap()
+            .activations
+    );
+    assert!(MapperStore::upsert(&store, &expired).await.is_err());
 }
 
 async fn create_user(store: &PostgresStore) -> TypedUuid<UserId> {

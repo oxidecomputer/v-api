@@ -861,6 +861,8 @@ pub struct Mapper {
     pub rule: Value,
     pub activations: Option<i32>,
     pub max_activations: Option<i32>,
+    /// The mapper does not activate at or after this time
+    pub expires_at: Option<DateTime<Utc>>,
     #[partial(NewMapper(skip))]
     pub source: MapperSource,
     #[partial(NewMapper(skip))]
@@ -881,6 +883,7 @@ impl From<MapperModel> for Mapper {
             rule: value.rule,
             activations: value.activations,
             max_activations: value.max_activations,
+            expires_at: value.expires_at,
             // By definition a stored mapper is dynamic
             source: MapperSource::Dynamic,
             depleted_at: value.depleted_at,

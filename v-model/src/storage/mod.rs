@@ -578,6 +578,7 @@ pub struct MapperFilter {
     pub id: Option<Vec<TypedUuid<MapperId>>>,
     pub name: Option<Vec<String>>,
     pub depleted: bool,
+    pub expired: bool,
     pub deleted: bool,
 }
 
@@ -594,6 +595,11 @@ impl MapperFilter {
 
     pub fn depleted(mut self, depleted: bool) -> Self {
         self.depleted = depleted;
+        self
+    }
+
+    pub fn expired(mut self, expired: bool) -> Self {
+        self.expired = expired;
         self
     }
 

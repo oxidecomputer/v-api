@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use chrono::{DateTime, Utc};
 use dropshot::{
     ClientErrorStatusCode, HttpError, HttpResponseCreated, HttpResponseOk, RequestContext,
 };
@@ -25,7 +26,7 @@ use crate::{
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListMappersQuery {
-    /// Include depleted mappers in the returned results
+    /// Include depleted and expired mappers in the returned results
     include_depleted: Option<bool>,
 }
 
@@ -53,6 +54,8 @@ pub struct CreateMapper {
     name: String,
     rule: Value,
     max_activations: Option<i32>,
+    /// The mapper does not activate at or after this time
+    expires_at: Option<DateTime<Utc>>,
 }
 
 #[instrument(skip(rqctx, body), err(Debug))]
@@ -64,6 +67,13 @@ where
     T: ApiContext,
     T::AppPermissions: VAppPermission,
 {
+    if body
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= Utc::now())
+    {
+        return Err(bad_request("Expiration must be in the future"));
+    }
+
     let (ctx, caller) = rqctx.as_ctx().await?;
     let visible_groups = ctx
         .group
@@ -80,6 +90,7 @@ where
                 rule: body.rule,
                 activations: body.max_activations.map(|_| 0),
                 max_activations: body.max_activations,
+                expires_at: body.expires_at,
             },
         )
         .await
