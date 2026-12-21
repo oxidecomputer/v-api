@@ -184,6 +184,39 @@ impl FromSql<diesel::sql_types::Varchar, Pg> for MapperSource {
     }
 }
 
+/// What a mapper is for
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromSqlRow, AsExpression, Serialize, Deserialize, JsonSchema,
+)]
+#[diesel(sql_type = diesel::sql_types::Varchar)]
+#[serde(rename_all = "snake_case")]
+pub enum MapperKind {
+    /// A general rule, created through the mapper endpoints or configuration
+    Rule,
+    /// A single use invite to one group, created through the group membership endpoints
+    Invite,
+}
+
+impl ToSql<diesel::sql_types::Varchar, Pg> for MapperKind {
+    fn to_sql(&self, out: &mut Output<Pg>) -> serialize::Result {
+        match *self {
+            MapperKind::Rule => out.write_all(b"rule")?,
+            MapperKind::Invite => out.write_all(b"invite")?,
+        }
+        Ok(IsNull::No)
+    }
+}
+
+impl FromSql<diesel::sql_types::Varchar, Pg> for MapperKind {
+    fn from_sql(bytes: <Pg as Backend>::RawValue<'_>) -> deserialize::Result<Self> {
+        match bytes.as_bytes() {
+            b"rule" => Ok(MapperKind::Rule),
+            b"invite" => Ok(MapperKind::Invite),
+            x => Err(format!("Unrecognized MapperKind variant {:?}", x).into()),
+        }
+    }
+}
+
 /// What happened to a mapper
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromSqlRow, AsExpression, Serialize, Deserialize, JsonSchema,

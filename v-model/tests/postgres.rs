@@ -23,7 +23,7 @@ use v_model::{
     jwk::PublicJwk,
     migrations::run_migrations_quiet,
     permissions::Principal,
-    schema_ext::{LoginAttemptState, MagicLinkAttemptState, MapperEventKind},
+    schema_ext::{LoginAttemptState, MagicLinkAttemptState, MapperEventKind, MapperKind},
     storage::{
         AccessGroupStore, ApiKeyFilter, ApiKeyStore, ApiUserFilter, ApiUserProviderFilter,
         ApiUserProviderStore, ApiUserStore, ListPagination, LoginAttemptStore,
@@ -617,6 +617,8 @@ async fn test_mapper_activation_limit() {
         activations: Some(0),
         max_activations: Some(1),
         expires_at: None,
+        kind: MapperKind::Rule,
+        group_id: None,
     };
 
     let created = MapperStore::upsert(&store, &seed).await.unwrap();
@@ -648,6 +650,8 @@ async fn test_mapper_activation_limit() {
         activations: Some(0),
         max_activations: Some(1),
         expires_at: None,
+        kind: MapperKind::Rule,
+        group_id: None,
     };
     MapperStore::upsert(&store, &race_seed).await.unwrap();
 
@@ -691,6 +695,8 @@ async fn test_mapper_expiration() {
         max_activations: Some(2),
         // Postgres stores microseconds
         expires_at: Some(expires_at.trunc_subsecs(6)),
+        kind: MapperKind::Rule,
+        group_id: None,
     };
     let live = mapper(Utc::now() + TimeDelta::try_hours(1).unwrap());
     let expired = mapper(Utc::now() - TimeDelta::try_hours(1).unwrap());
@@ -777,6 +783,62 @@ async fn test_mapper_event_kinds() {
     .unwrap();
     assert_eq!(1, created.len());
     assert_eq!(Some(creator), created[0].actor);
+}
+
+// Invites name their group by id and are listed by kind and group. An invite must name a group.
+#[tokio::test]
+async fn test_mapper_invites() {
+    let db = TestDb::new("test_mapper_invites");
+    let store = PostgresStore::new(&db.url()).await.unwrap();
+
+    let group = AccessGroupStore::<TestPermission>::upsert(
+        &store,
+        &NewAccessGroup {
+            id: TypedUuid::new_v4(),
+            name: "friends".to_string(),
+            permissions: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mapper = |kind, group_id| NewMapper {
+        id: TypedUuid::new_v4(),
+        name: format!("mapper-{}", Uuid::new_v4()),
+        rule: serde_json::json!({ "rule": "default" }),
+        activations: Some(0),
+        max_activations: Some(1),
+        expires_at: None,
+        kind,
+        group_id,
+    };
+    let invite = mapper(MapperKind::Invite, Some(group.id));
+    let created = MapperStore::upsert(&store, &invite).await.unwrap();
+    assert_eq!(MapperKind::Invite, created.kind);
+    assert_eq!(Some(group.id), created.group_id);
+    MapperStore::upsert(&store, &mapper(MapperKind::Rule, None))
+        .await
+        .unwrap();
+
+    let invites = MapperStore::list(
+        &store,
+        MapperFilter::default()
+            .kind(Some(MapperKind::Invite))
+            .group_id(Some(vec![group.id])),
+        &ListPagination::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        vec![invite.id],
+        invites.iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+
+    assert!(
+        MapperStore::upsert(&store, &mapper(MapperKind::Invite, None))
+            .await
+            .is_err()
+    );
 }
 
 async fn create_user(store: &PostgresStore) -> TypedUuid<UserId> {

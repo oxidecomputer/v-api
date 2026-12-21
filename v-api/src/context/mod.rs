@@ -24,9 +24,10 @@ use v_model::saga::{
 };
 use v_model::{
     AccessGroup, AccessGroupId, AccessGroupSource, ApiUserInfo, ApiUserProvider, LinkRequest,
-    Mapper, MapperSource, NewApiUserProvider, NewLinkRequest, OAuthClientId, Permissions, UserId,
-    UserProviderId,
+    Mapper, MapperId, MapperSource, NewApiUserProvider, NewLinkRequest, OAuthClientId, Permissions,
+    UserId, UserProviderId,
     permissions::{Caller, Permission},
+    schema_ext::MapperKind,
     storage::{
         AccessGroupFilter, AccessGroupStore, AccessTokenStore, ApiKeyStore,
         ApiUserContactEmailStore, ApiUserFilter, ApiUserProviderFilter, ApiUserProviderStore,
@@ -59,13 +60,17 @@ use crate::{
     permissions::{VAppPermission, VPermission},
     response::{ResourceErrorInner, unauthorized},
     util::response::{
-        ResourceResult, client_error, internal_error, resource_error, resource_restricted,
+        ResourceError, ResourceResult, client_error, internal_error, resource_error,
+        resource_restricted,
     },
 };
 
+/// How long an invite to a group can be accepted
+const DEFAULT_INVITE_TTL: TimeDelta = TimeDelta::days(30);
+
 pub mod auth;
 pub mod group;
-pub use group::GroupContext;
+pub use group::{GroupContext, GroupInvite, GroupMembershipGrant};
 pub mod link;
 pub use link::LinkContext;
 pub mod login;
@@ -73,6 +78,7 @@ pub use login::LoginContext;
 pub mod magic_link;
 pub use magic_link::{MagicLinkContext, MagicLinkMessage, MagicLinkTarget};
 pub mod mapping;
+use mapping::AddMapperError;
 pub use mapping::MappingContext;
 pub mod oauth;
 pub use oauth::{
@@ -781,6 +787,155 @@ where
             .await
     }
 
+    /// Adds every user holding `email` to a group. If no user holds it yet, invites the first
+    /// user to log in with it. Requires the same permissions as adding an existing user to the
+    /// group. `email` is expected to be normalized by the caller.
+    pub async fn grant_group_membership(
+        &self,
+        caller: &Caller<T>,
+        group_id: &TypedUuid<AccessGroupId>,
+        email: &str,
+    ) -> ResourceResult<GroupMembershipGrant, StoreError> {
+        let group = self.group.get_group(caller, group_id).await?;
+        if !UserContext::can_change_membership(caller, &group, "add") {
+            return resource_restricted();
+        }
+
+        // Looked up without the caller's view of users. The caller learns only whether the email
+        // belongs to a user, not which.
+        let filter = ApiUserProviderFilter {
+            email: Some(vec![email.to_string()]),
+            ..Default::default()
+        };
+        let user_ids =
+            ApiUserProviderStore::list(&*self.storage, filter, &ListPagination::unlimited())
+                .await?
+                .into_iter()
+                .map(|provider| provider.user_id)
+                .collect::<BTreeSet<_>>();
+
+        let mut added = false;
+        for user_id in &user_ids {
+            match self
+                .user
+                .add_user_to_group_unread(caller, user_id, &group)
+                .await
+            {
+                Ok(_) => added = true,
+                // The provider of a deleted user may outlive it
+                Err(ResourceError::DoesNotExist) => {
+                    tracing::info!(?user_id, "Skipping deleted user with matching email");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if added {
+            return Ok(GroupMembershipGrant::Added);
+        }
+
+        let existing = self
+            .mapping
+            .list_invites(group_id)
+            .await?
+            .into_iter()
+            .find(|mapper| {
+                mapper.rule.get("email").and_then(|email| email.as_str()) == Some(email)
+            });
+        let mapper = match existing {
+            Some(mapper) => mapper,
+            None => {
+                let mapper = self
+                    .mapping
+                    .add_invite(caller, &group, email, Utc::now() + DEFAULT_INVITE_TTL)
+                    .await
+                    .map_err(|err| match err {
+                        AddMapperError::InvalidRule => {
+                            ResourceError::InternalError(StoreError::InvariantFailed(
+                                "Mapping engine does not support email address rules".to_string(),
+                            ))
+                        }
+                        AddMapperError::Resource(err) => err,
+                        // Email address rules do not name an account that needs resolving
+                        err @ (AddMapperError::UnsupportedProvider(_)
+                        | AddMapperError::Identity(_)) => ResourceError::InternalError(
+                            StoreError::InvariantFailed(err.to_string()),
+                        ),
+                    })?;
+                tracing::info!(caller = ?caller.principal, ?group_id, invite_id = ?mapper.id, "Created group invite");
+                mapper
+            }
+        };
+
+        let created_by = self
+            .mapping
+            .creators(vec![mapper.id])
+            .await?
+            .remove(&mapper.id);
+        GroupInvite::from_mapper(mapper, created_by)
+            .map(|invite| GroupMembershipGrant::Invited { invite })
+            .ok_or_else(|| {
+                ResourceError::InternalError(StoreError::InvariantFailed(
+                    "Stored invite is malformed".to_string(),
+                ))
+            })
+    }
+
+    /// The invites to a group that can still be accepted
+    pub async fn list_group_invites(
+        &self,
+        caller: &Caller<T>,
+        group_id: &TypedUuid<AccessGroupId>,
+    ) -> ResourceResult<Vec<GroupInvite>, StoreError> {
+        let group = self.group.get_group(caller, group_id).await?;
+        if !caller.can(&VPermission::ManageGroupMembership(group.id).into()) {
+            return resource_restricted();
+        }
+
+        let invites = self.mapping.list_invites(group_id).await?;
+        let mut creators = self
+            .mapping
+            .creators(invites.iter().map(|invite| invite.id).collect())
+            .await?;
+
+        Ok(invites
+            .into_iter()
+            .filter_map(|mapper| {
+                let created_by = creators.remove(&mapper.id);
+                GroupInvite::from_mapper(mapper, created_by)
+            })
+            .collect())
+    }
+
+    /// Revokes an invite to a group. Revoking never adds access, so it requires only the
+    /// group's membership permission.
+    pub async fn revoke_group_invite(
+        &self,
+        caller: &Caller<T>,
+        group_id: &TypedUuid<AccessGroupId>,
+        invite_id: &TypedUuid<MapperId>,
+    ) -> ResourceResult<GroupInvite, StoreError> {
+        let group = self.group.get_group(caller, group_id).await?;
+        if !caller.can(&VPermission::ManageGroupMembership(group.id).into()) {
+            return resource_restricted();
+        }
+
+        let mapper = self
+            .mapping
+            .revoke_invite(caller, group_id, invite_id)
+            .await?;
+        let created_by = self
+            .mapping
+            .creators(vec![mapper.id])
+            .await?
+            .remove(&mapper.id);
+        GroupInvite::from_mapper(mapper, created_by).ok_or_else(|| {
+            ResourceError::InternalError(StoreError::InvariantFailed(
+                "Stored invite is malformed".to_string(),
+            ))
+        })
+    }
+
     pub async fn remove_api_user_from_group(
         &self,
         caller: &Caller<T>,
@@ -1262,6 +1417,8 @@ where
                     activations: None,
                     max_activations: None,
                     expires_at: None,
+                    kind: MapperKind::Rule,
+                    group_id: None,
                     source: MapperSource::Preset,
                     depleted_at: None,
                     created_at: Utc::now(),
@@ -2494,9 +2651,10 @@ pub(crate) mod test_mocks {
 
     use super::{PresetGroupConfig, VContext};
 
-    /// An event store that accepts every event
+    /// An event store that accepts every event, and lists none
     pub fn recording_event_store() -> v_model::storage::MockMapperEventStore {
         let mut store = v_model::storage::MockMapperEventStore::new();
+        store.expect_list().returning(|_, _| Ok(vec![]));
         store.expect_record().returning(|event| {
             Ok(v_model::MapperEvent {
                 id: event.id,

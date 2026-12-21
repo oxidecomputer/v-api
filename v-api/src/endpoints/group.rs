@@ -11,15 +11,15 @@ use serde::Deserialize;
 use std::fmt::Debug;
 use tracing::instrument;
 use v_model::{
-    AccessGroup, AccessGroupId, NewAccessGroup,
+    AccessGroup, AccessGroupId, MapperId, NewAccessGroup,
     permissions::{Permission, PermissionStorage, Permissions},
     storage::AccessGroupFilter,
 };
 
 use crate::{
-    context::{ApiContext, VContextWithCaller},
+    context::{ApiContext, GroupInvite, GroupMembershipGrant, VContextWithCaller},
     permissions::VAppPermission,
-    response::client_error,
+    response::{bad_request, client_error},
 };
 
 fn into_group_response<T, U>(group: AccessGroup<T>) -> AccessGroup<U>
@@ -184,4 +184,86 @@ where
             .await
             .map(into_group_response)?,
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct GrantGroupMembershipBody {
+    /// A verified email address from any login provider
+    email: String,
+}
+
+/// Adds the users with an email to a group, or invites the first user to log in with it
+#[instrument(skip(rqctx), err(Debug))]
+pub async fn grant_group_membership_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: AccessGroupPath,
+    body: GrantGroupMembershipBody,
+) -> Result<HttpResponseOk<GroupMembershipGrant>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let email = normalize_email(&body.email).ok_or_else(|| bad_request("Invalid email"))?;
+
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    Ok(HttpResponseOk(
+        ctx.grant_group_membership(&caller, &path.group_id, &email)
+            .await?,
+    ))
+}
+
+#[instrument(skip(rqctx), err(Debug))]
+pub async fn list_group_invites_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: AccessGroupPath,
+) -> Result<HttpResponseOk<Vec<GroupInvite>>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    Ok(HttpResponseOk(
+        ctx.list_group_invites(&caller, &path.group_id).await?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct GroupInvitePath {
+    group_id: TypedUuid<AccessGroupId>,
+    invite_id: TypedUuid<MapperId>,
+}
+
+#[instrument(skip(rqctx), err(Debug))]
+pub async fn revoke_group_invite_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: GroupInvitePath,
+) -> Result<HttpResponseOk<GroupInvite>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    Ok(HttpResponseOk(
+        ctx.revoke_group_invite(&caller, &path.group_id, &path.invite_id)
+            .await?,
+    ))
+}
+
+/// Trimmed and lowercased, if it is a single valid address
+fn normalize_email(email: &str) -> Option<String> {
+    let email = email.trim().to_lowercase();
+    crate::email::email_domain(&email).map(|_| email)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_email;
+
+    #[test]
+    fn test_normalize_email() {
+        assert_eq!(
+            Some("bob@example.com".to_string()),
+            normalize_email(" Bob@Example.COM\n")
+        );
+        for email in ["", "  ", "bob", "Bob <bob@example.com>", "a@b.com,c@d.com"] {
+            assert_eq!(None, normalize_email(email), "{email:?}");
+        }
+    }
 }
