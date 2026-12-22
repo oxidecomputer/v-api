@@ -859,7 +859,7 @@ where
         caller: &Caller<T>,
         api_user: &TypedUuid<UserId>,
     ) -> ResourceResult<usize, UserContextError> {
-        if caller.can(&VPermission::ManageApiUser(*api_user).into()) {
+        if caller.can(&VPermission::RevokeApiUserSessions(*api_user).into()) {
             let filter = AccessTokenFilter {
                 api_user_id: Some(vec![*api_user]),
                 ..Default::default()

@@ -1892,40 +1892,65 @@ mod tests {
     #[tokio::test]
     async fn test_logout_api_user_permissions() {
         let api_user_id = TypedUuid::new_v4();
+        let other_user_id = TypedUuid::new_v4();
 
-        // Expecting exactly one revoke also proves that the forbidden call never reached storage
+        let forbidden = [
+            VPermission::GetApiUser(api_user_id),
+            VPermission::RevokeApiUserSessions(other_user_id),
+            VPermission::ManageApiUser(other_user_id),
+            VPermission::ManageApiUsers(BTreeSet::from([other_user_id])),
+        ];
+        let allowed = [
+            VPermission::RevokeApiUserSessions(api_user_id),
+            VPermission::ManageApiUser(api_user_id),
+            VPermission::ManageApiUsers(BTreeSet::from([api_user_id])),
+            VPermission::ManageApiUsersAll,
+        ];
+
+        // Expecting one revoke per allowed caller also proves that no forbidden call reached
+        // storage
         let mut token_store = MockAccessTokenStore::new();
         token_store
             .expect_revoke()
             .withf(move |filter: &AccessTokenFilter| filter.api_user_id == Some(vec![api_user_id]))
-            .times(1)
+            .times(allowed.len())
             .returning(|_| Ok(3));
 
         let mut storage = MockStorage::new();
         storage.access_token_store = Some(Arc::new(token_store));
         let ctx = mock_context(Arc::new(storage)).await;
 
-        let can_only_read = caller_with(vec![VPermission::GetApiUser(api_user_id)]);
-        let resp = logout_api_user_inner(
-            &ctx,
-            can_only_read,
-            ApiUserPath {
-                user_id: api_user_id,
-            },
-        )
-        .await;
-        assert_eq!(get_status(&resp), StatusCode::FORBIDDEN);
+        for permission in forbidden {
+            let resp = logout_api_user_inner(
+                &ctx,
+                caller_with(vec![permission.clone()]),
+                ApiUserPath {
+                    user_id: api_user_id,
+                },
+            )
+            .await;
+            assert_eq!(
+                get_status(&resp),
+                StatusCode::FORBIDDEN,
+                "{permission:?} was allowed"
+            );
+        }
 
-        let can_manage = caller_with(vec![VPermission::ManageApiUser(api_user_id)]);
-        let resp = logout_api_user_inner(
-            &ctx,
-            can_manage,
-            ApiUserPath {
-                user_id: api_user_id,
-            },
-        )
-        .await;
-        assert_eq!(get_status(&resp), StatusCode::OK);
-        assert_eq!(3, resp.unwrap().0.count);
+        for permission in allowed {
+            let resp = logout_api_user_inner(
+                &ctx,
+                caller_with(vec![permission.clone()]),
+                ApiUserPath {
+                    user_id: api_user_id,
+                },
+            )
+            .await;
+            assert_eq!(
+                get_status(&resp),
+                StatusCode::OK,
+                "{permission:?} was refused"
+            );
+            assert_eq!(3, resp.unwrap().0.count);
+        }
     }
 }
