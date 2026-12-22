@@ -76,7 +76,7 @@ where
 /// Retrieves the currently authenticated user's information.
 ///
 /// Returns the user's details along with their associated identity providers.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn get_self_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
 ) -> Result<HttpResponseOk<GetUserResponse<U>>, HttpError>
@@ -106,7 +106,7 @@ where
 /// Retrieves a specific API user by their unique identifier.
 ///
 /// Returns the user's details along with their associated identity providers.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn get_api_user_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: Path<ApiUserPath>,
@@ -141,7 +141,7 @@ pub struct CallerResponse<T> {
 /// Lists all API users in the system.
 ///
 /// Returns a collection of all users along with their associated identity providers.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_user_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
 ) -> Result<HttpResponseOk<Vec<GetUserResponse<U>>>, HttpError>
@@ -202,7 +202,7 @@ pub struct ApiUserPath {
 /// List all sessions for a user.
 ///
 /// Returns a list of sessions.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_user_sessions_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -235,7 +235,7 @@ pub struct RevokedResponse {
 /// Revoke all sessions for a user.
 ///
 /// Returns the number of sessions that were revoked.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn logout_api_user_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -267,7 +267,7 @@ where
 ///
 /// Returns a collection of API tokens associated with the specified user,
 /// including their permissions.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_user_tokens_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -375,7 +375,7 @@ pub struct InitialApiKeyResponse<T> {
 /// Generates a new API token with optional permissions and an expiration date.
 /// Returns the newly created token including the plaintext token value, which
 /// is only available at creation time and cannot be retrieved later.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn create_api_user_token_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -444,7 +444,7 @@ pub struct ApiUserTokenPath {
 ///
 /// Returns the token's metadata including its permissions and creation timestamp.
 /// Note: The actual token value is not returned as it is only available at creation time.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn get_api_user_token_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserTokenPath,
@@ -482,7 +482,7 @@ where
 ///
 /// Permanently invalidates the specified API token, preventing any further
 /// authentication attempts using that token. Returns the deleted token's metadata.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn delete_api_user_token_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserTokenPath,
@@ -621,7 +621,7 @@ pub struct AddGroupBody {
 /// Adds an API user to an access group.
 ///
 /// Returns the updated user information.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn add_api_user_to_group_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -656,7 +656,7 @@ pub struct ApiUserRemoveGroupPath {
 /// Removes an API user from an access group.
 ///
 /// Returns the updated user information.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn remove_api_user_from_group_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserRemoveGroupPath,
@@ -689,7 +689,7 @@ pub struct ApiUserGroupPath {
 /// Lists all API users that are members of a specific access group.
 ///
 /// Returns a collection of users who belong to the specified group.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_users_for_group_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserGroupPath,
