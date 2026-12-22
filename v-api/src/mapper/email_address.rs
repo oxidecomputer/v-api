@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::instrument;
 
 use crate::endpoints::login::UserInfo;
 
@@ -58,6 +59,7 @@ impl MapperRule for EmailAddressMapper {
         &self.grants
     }
 
+    #[instrument(name = "EmailAddressMapper::matches", skip_all)]
     async fn matches(&self, user: &UserInfo) -> bool {
         user.verified_emails
             .iter()

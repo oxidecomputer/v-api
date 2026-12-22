@@ -4,6 +4,7 @@
 
 use newtype_uuid::TypedUuid;
 use std::sync::Arc;
+use tracing::instrument;
 use v_model::{
     AccessGroup, AccessGroupId, NewAccessGroup,
     permissions::{Caller, PermissionStorage, Permissions},
@@ -69,6 +70,7 @@ where
                 .unwrap_or(true)
     }
 
+    #[instrument(name = "GroupContext::get_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_group(
         &self,
         caller: &Caller<T>,
@@ -91,6 +93,7 @@ where
         }
     }
 
+    #[instrument(name = "GroupContext::list_groups", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_groups(
         &self,
         caller: &Caller<T>,
@@ -111,6 +114,7 @@ where
         Ok(groups)
     }
 
+    #[instrument(name = "GroupContext::create_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_group(
         &self,
         caller: &Caller<T>,
@@ -134,6 +138,7 @@ where
     }
 
     /// Adds a permission to a group.
+    #[instrument(name = "GroupContext::add_permission_to_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_permission_to_group(
         &self,
         caller: &Caller<T>,
@@ -145,6 +150,7 @@ where
     }
 
     /// Removes a permission from a group.
+    #[instrument(name = "GroupContext::remove_permission_from_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn remove_permission_from_group(
         &self,
         caller: &Caller<T>,
@@ -156,6 +162,7 @@ where
     }
 
     /// Applies a change to a stored group.
+    #[instrument(name = "GroupContext::modify_group", skip_all, fields(caller = ?caller.principal))]
     async fn modify_group(
         &self,
         caller: &Caller<T>,
@@ -221,6 +228,7 @@ where
         }
     }
 
+    #[instrument(name = "GroupContext::delete_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_group(
         &self,
         caller: &Caller<T>,

@@ -271,6 +271,7 @@ where
     list_service_account_tokens_inner(ctx, caller, &path.into_inner().client_id).await
 }
 
+#[instrument(skip_all)]
 pub async fn list_service_account_tokens_inner<T>(
     ctx: &VContext<T>,
     caller: Caller<T>,
@@ -306,6 +307,7 @@ where
     revoke_service_account_token_inner(ctx, caller, &path.client_id, &path.token_id).await
 }
 
+#[instrument(skip_all)]
 pub async fn revoke_service_account_token_inner<T>(
     ctx: &VContext<T>,
     caller: Caller<T>,

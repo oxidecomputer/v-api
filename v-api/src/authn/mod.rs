@@ -20,6 +20,7 @@ use rsa::{
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use thiserror::Error;
+use tracing::instrument;
 use v_api_param::ParamResolutionError;
 use v_model::permissions::PermissionStorage;
 
@@ -85,6 +86,7 @@ impl From<Jwt<TokenClaims>> for AuthToken {
 
 impl AuthToken {
     // Extract an AuthToken from a Dropshot request
+    #[instrument(name = "AuthToken::extract", skip_all)]
     pub async fn extract<T>(
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     ) -> Result<AuthToken, AuthError>
@@ -264,6 +266,7 @@ pub enum SignerKey {
 }
 
 impl Signer {
+    #[instrument(name = "Signer::sign", skip_all)]
     pub async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SigningKeyError> {
         match &self.key {
             SignerKey::Local(local) => {
@@ -362,6 +365,7 @@ impl Signer {
 
 #[async_trait]
 impl Sign for Signer {
+    #[instrument(name = "Signer::sign", skip_all)]
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SigningKeyError> {
         Signer::sign(self, message).await
     }

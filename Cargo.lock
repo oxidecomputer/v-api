@@ -4810,6 +4810,7 @@ dependencies = [
  "chrono",
  "cookie",
  "crc32c",
+ "diesel",
  "dropshot",
  "dropshot-authorization-header",
  "email_address",

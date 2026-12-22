@@ -7,6 +7,7 @@ use dropshot::RequestContext;
 use jsonwebtoken::jwk::JwkSet;
 use serde::Serialize;
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use tracing::instrument;
 use v_model::permissions::{Caller, Principal};
 
 use crate::{
@@ -33,6 +34,7 @@ struct SecretSigner(Arc<Signer>);
 
 #[async_trait]
 impl Sign for SecretSigner {
+    #[instrument(name = "SecretSigner::sign", skip_all)]
     async fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SigningKeyError> {
         self.0.sign(&[SECRET_DOMAIN, message].concat()).await
     }
@@ -126,10 +128,12 @@ where
         self.jwt.default_expiration
     }
 
+    #[instrument(name = "AuthContext::jwks", skip_all)]
     pub async fn jwks(&self) -> &JwkSet {
         &self.jwt.jwks
     }
 
+    #[instrument(name = "AuthContext::sign_jwt", skip_all)]
     pub async fn sign_jwt<C>(&self, claims: &C) -> Result<String, JwtSignerError>
     where
         C: Serialize + Debug,
@@ -166,6 +170,7 @@ where
         self.oauth_providers.insert(name, provider_fn);
     }
 
+    #[instrument(name = "AuthContext::get_oauth_provider", skip_all)]
     pub async fn get_oauth_provider(
         &self,
         provider: &OAuthProviderName,
@@ -176,6 +181,7 @@ where
             .ok_or(OAuthProviderError::FailToCreateInvalidProvider)
     }
 
+    #[instrument(name = "AuthContext::authn_token", skip_all)]
     pub async fn authn_token(
         &self,
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,

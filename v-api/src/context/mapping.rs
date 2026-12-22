@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
 };
+use tracing::instrument;
 use v_model::{
     AccessGroup, AccessGroupId, Mapper, MapperEvent, MapperId, MapperSource, NewMapper,
     NewMapperEvent, UserId,
@@ -97,6 +98,7 @@ where
         }
     }
 
+    #[instrument(name = "MappingContext::get_mappers", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_mappers(
         &self,
         caller: &Caller<T>,
@@ -118,6 +120,7 @@ where
     }
 
     /// Stores a new mapper.
+    #[instrument(name = "MappingContext::add_mapper", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_mapper(
         &self,
         caller: &Caller<T>,
@@ -151,6 +154,7 @@ where
         }
     }
 
+    #[instrument(name = "MappingContext::resolve_identity", skip_all)]
     async fn resolve_identity(&self, rule: &Value) -> Result<Value, AddMapperError> {
         match self
             .engine
@@ -222,6 +226,7 @@ where
         }
     }
 
+    #[instrument(name = "MappingContext::remove_mapper", skip_all, fields(caller = ?caller.principal))]
     pub async fn remove_mapper(
         &self,
         caller: &Caller<T>,
@@ -235,6 +240,7 @@ where
     }
 
     /// The permissions and groups that every matching mapper hands to the user.
+    #[instrument(name = "MappingContext::get_mapped_fields", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_mapped_fields(
         &self,
         caller: &Caller<T>,
@@ -320,6 +326,7 @@ where
     }
 
     // TODO: Create a permission for this that only the registration user has
+    #[instrument(name = "MappingContext::consume_mapping_activation", skip_all)]
     async fn consume_mapping_activation(&self, mapper: &Mapper) -> Result<(), StoreError> {
         // Activations are only incremented if the rule actually has a max activation value
         let activations = mapper
@@ -334,6 +341,7 @@ where
             .map(|_| ())
     }
 
+    #[instrument(name = "MappingContext::record_mapper_event", skip_all)]
     async fn record_mapper_event(
         &self,
         mapper: &Mapper,

@@ -202,6 +202,7 @@ impl AuthorizationRequest {
 
 // Lookup the client specified by the provided client id and verify that the redirect uri
 // is a valid for this client. If either of these fail we return an unauthorized response
+#[instrument(skip_all)]
 async fn get_oauth_client<T>(
     ctx: &VContext<T>,
     client_id: &TypedUuid<OAuthClientId>,
@@ -510,6 +511,7 @@ where
     }
 }
 
+#[instrument(skip_all)]
 pub async fn authz_code_callback_op_inner<T>(
     ctx: &VContext<T>,
     attempt_id: &TypedUuid<LoginAttemptId>,
@@ -804,6 +806,7 @@ where
 /// The exchange must ask for the authorization code grant (RFC 6749 §4.1.3). A client secret that
 /// was provided must be valid. One may only be omitted by the public client the provider's PKCE
 /// flow is configured with.
+#[instrument(skip_all)]
 async fn authorize_code_exchange<T>(
     ctx: &VContext<T>,
     provider: &dyn OAuthProvider,

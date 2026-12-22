@@ -117,6 +117,7 @@ where
         self
     }
 
+    #[instrument(name = "MagicLinkContext::create_magic_link", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_magic_link(
         &self,
         caller: &Caller<T>,
@@ -134,6 +135,7 @@ where
         }
     }
 
+    #[instrument(name = "MagicLinkContext::get_magic_link", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_magic_link(
         &self,
         caller: &Caller<T>,
@@ -148,6 +150,7 @@ where
         }
     }
 
+    #[instrument(name = "MagicLinkContext::list_magic_links", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_magic_links(
         &self,
         caller: &Caller<T>,
@@ -169,6 +172,7 @@ where
         Ok(clients)
     }
 
+    #[instrument(name = "MagicLinkContext::add_magic_link_secret", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_magic_link_secret(
         &self,
         caller: &Caller<T>,
@@ -191,6 +195,7 @@ where
         }
     }
 
+    #[instrument(name = "MagicLinkContext::delete_magic_link_secret", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_magic_link_secret(
         &self,
         caller: &Caller<T>,
@@ -213,6 +218,7 @@ where
         }
     }
 
+    #[instrument(name = "MagicLinkContext::add_magic_link_redirect_uri", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_magic_link_redirect_uri(
         &self,
         caller: &Caller<T>,
@@ -236,6 +242,7 @@ where
         }
     }
 
+    #[instrument(name = "MagicLinkContext::delete_magic_link_redirect_uri", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_magic_link_redirect_uri(
         &self,
         caller: &Caller<T>,
@@ -258,6 +265,7 @@ where
         }
     }
 
+    #[instrument(name = "MagicLinkContext::find_login_attempt", skip_all)]
     pub async fn find_login_attempt(
         &self,
         signature: &str,
@@ -273,7 +281,11 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[instrument(skip(self, key, signer, redirect_uri, recipient), err(Debug))]
+    #[instrument(
+        name = "MagicLinkContext::send_login_attempt",
+        skip(self, key, signer, redirect_uri, recipient),
+        err(Debug)
+    )]
     pub async fn send_login_attempt(
         &self,
         key: RawKey,
@@ -353,6 +365,7 @@ where
         .await?)
     }
 
+    #[instrument(name = "MagicLinkContext::complete_login_attempt", skip_all)]
     pub async fn complete_login_attempt<V>(
         &self,
         attempt_id: TypedUuid<MagicLinkAttemptId>,
@@ -402,7 +415,7 @@ where
         }
     }
 
-    #[instrument]
+    #[instrument(skip_all, fields(attempt = ?attempt.id))]
     fn inspect_failed_transition(
         attempt: MagicLinkAttempt,
         signature: &str,

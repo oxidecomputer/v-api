@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::instrument;
 
 use crate::endpoints::login::{ExternalUserId, UserInfo, oauth::OAuthProviderName};
 
@@ -72,6 +73,7 @@ impl MapperRule for GitHubUsernameMapper {
 
     /// Only a GitHub login for the pinned account id can match. Display names from other providers
     /// are freely editable by their owners, so they say nothing about who holds a GitHub username.
+    #[instrument(name = "GitHubUsernameMapper::matches", skip_all)]
     async fn matches(&self, user: &UserInfo) -> bool {
         matches!(&user.external_id, ExternalUserId::GitHub(id) if id == &self.github_id)
             && user

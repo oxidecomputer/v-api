@@ -13,6 +13,7 @@ use oauth2::{
     basic::BasicClient,
 };
 use secrecy::{ExposeSecret, SecretString};
+use tracing::instrument;
 use v_model::{LoginAttempt, permissions::PermissionStorage};
 
 use super::OAuthProvider;
@@ -77,6 +78,7 @@ pub(crate) struct UpstreamTokens {
     pub refresh_token: Option<SecretString>,
 }
 
+#[instrument(skip_all)]
 pub(crate) async fn complete_exchange<T>(
     ctx: &VContext<T>,
     mut info: UserInfo,
@@ -152,6 +154,7 @@ where
 
 /// Determine if a user is allowed to retrieve the IdP token based on whether it was
 /// requested and whether the user has the `RetrieveRemoteAccessToken` permission
+#[instrument(skip_all)]
 pub(crate) async fn should_provide_idp_token<T>(
     ctx: &VContext<T>,
     requested: bool,
@@ -233,6 +236,7 @@ fn revocation_client(
 /// Per RFC 7009 §2.1, revoking a refresh token invalidates the access tokens
 /// issued under the same grant. We revoke the access tokens as well in the
 /// event the provider fails to cascade.
+#[instrument(skip_all)]
 pub(crate) async fn revoke_upstream_tokens(
     provider: &dyn OAuthProvider,
     attempt: &LoginAttempt,
@@ -267,6 +271,7 @@ pub(crate) async fn revoke_upstream_tokens(
 
 /// Revoke a single upstream IdP token. Failures are logged but do not propagate, since the
 /// overall exchange should not fail just because revocation was unsuccessful.
+#[instrument(skip_all, fields(otel.kind = "client"))]
 async fn revoke_upstream_token(
     provider: &dyn OAuthProvider,
     client: &RevocationClient,

@@ -131,7 +131,7 @@ impl<T> UserInfoProvider for T
 where
     T: OAuthProvider + ExtractUserInfo + Send + Sync + ?Sized,
 {
-    #[instrument(skip(token))]
+    #[instrument(name = "UserInfoProvider::get_user_info", skip_all)]
     async fn get_user_info(&self, token: &str) -> Result<UserInfo, UserInfoError> {
         tracing::trace!("Requesting user information from OAuth provider");
 

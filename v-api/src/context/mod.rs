@@ -318,6 +318,7 @@ where
     T: VAppPermission,
     U: ApiContext<AppPermissions = T>,
 {
+    #[instrument(name = "RequestContext::as_ctx", skip_all)]
     async fn as_ctx(&self) -> Result<(&VContext<T>, Caller<T>), VContextCallerError<T>> {
         let ctx = self.v_ctx();
         let caller = ctx.get_caller(self).await?;
@@ -377,6 +378,7 @@ where
         self.user.set_storage(self.storage.clone());
     }
 
+    #[instrument(name = "VContext::jwks", skip_all)]
     pub async fn jwks(&self) -> &JwkSet {
         self.auth.jwks().await
     }
@@ -385,6 +387,7 @@ where
         self.public_url().to_string()
     }
 
+    #[instrument(name = "VContext::service_token", skip_all)]
     pub async fn service_token(&self, audience: &str) -> Result<String, JwtSignerError> {
         #[derive(Debug, Serialize)]
         struct ServiceClaims {
@@ -406,6 +409,7 @@ where
         .await
     }
 
+    #[instrument(name = "VContext::sign_jwt", skip_all)]
     pub async fn sign_jwt<C>(&self, claims: &C) -> Result<String, JwtSignerError>
     where
         C: Serialize + Debug,
@@ -484,6 +488,7 @@ where
         }
     }
 
+    #[instrument(name = "VContext::generate_service_account_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn generate_service_account_token(
         &self,
         caller: &Caller<T>,
@@ -534,6 +539,7 @@ where
         self.auth.insert_oauth_provider(name, provider_fn);
     }
 
+    #[instrument(name = "VContext::get_oauth_provider", skip_all)]
     pub async fn get_oauth_provider(
         &self,
         provider: &OAuthProviderName,
@@ -541,6 +547,7 @@ where
         self.auth.get_oauth_provider(provider).await
     }
 
+    #[instrument(name = "VContext::get_caller", skip_all)]
     pub async fn get_caller(
         &self,
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
@@ -549,6 +556,7 @@ where
             .await
     }
 
+    #[instrument(name = "VContext::get_caller_from_token", skip_all)]
     pub async fn get_caller_from_token(
         &self,
         auth: Option<&AuthToken>,
@@ -571,7 +579,7 @@ where
         }
     }
 
-    #[instrument(skip(self, info), fields(info.external_id))]
+    #[instrument(name = "VContext::register_api_user", skip_all, fields(caller = ?caller.principal, info.external_id))]
     pub async fn register_api_user(
         &self,
         caller: &Caller<T>,
@@ -708,6 +716,7 @@ where
     }
 
     /// Issues an access token to a user through the named client
+    #[instrument(name = "VContext::generate_access_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn generate_access_token(
         &self,
         caller: &Caller<T>,
@@ -727,6 +736,7 @@ where
         Ok(token)
     }
 
+    #[instrument(name = "VContext::list_api_users_for_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_api_users_for_group(
         &self,
         caller: &Caller<T>,
@@ -746,6 +756,7 @@ where
         }
     }
 
+    #[instrument(name = "VContext::add_api_user_to_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_api_user_to_group(
         &self,
         caller: &Caller<T>,
@@ -758,6 +769,7 @@ where
             .await
     }
 
+    #[instrument(name = "VContext::remove_api_user_from_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn remove_api_user_from_group(
         &self,
         caller: &Caller<T>,
@@ -770,6 +782,7 @@ where
             .await
     }
 
+    #[instrument(name = "VContext::complete_link_request", skip_all, fields(caller = ?caller.principal))]
     pub async fn complete_link_request(
         &self,
         caller: &Caller<T>,

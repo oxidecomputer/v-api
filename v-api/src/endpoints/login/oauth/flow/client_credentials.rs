@@ -103,6 +103,7 @@ where
 }
 
 /// Issues a service account token to a client that authenticates with a signed assertion.
+#[instrument(skip_all)]
 pub async fn client_credentials_token_inner<T>(
     ctx: &VContext<T>,
     headers: &http::HeaderMap,

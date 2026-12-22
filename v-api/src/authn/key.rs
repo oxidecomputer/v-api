@@ -6,6 +6,7 @@ use hex::FromHexError;
 use rand::Rng as _;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use thiserror::Error;
+use tracing::instrument;
 use uuid::Uuid;
 
 use crate::authn::{Sign, Verify};
@@ -73,6 +74,7 @@ impl RawKey {
         &self.clear.expose_secret()[0..KEY_ID_LEN]
     }
 
+    #[instrument(name = "RawKey::sign", skip_all)]
     pub async fn sign(self, signer: &dyn Sign) -> Result<SignedKey, ApiKeyError> {
         let signature = hex::encode(
             signer

@@ -104,6 +104,7 @@ impl<T> ApiUserStore<T> for PostgresStore
 where
     T: Permission,
 {
+    #[instrument(name = "ApiUserStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<UserId>,
@@ -123,6 +124,7 @@ where
         Ok(user.into_iter().nth(0))
     }
 
+    #[instrument(name = "ApiUserStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: ApiUserFilter,
@@ -214,6 +216,7 @@ where
         Ok(users)
     }
 
+    #[instrument(name = "ApiUserStore::create", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn create(&self, user: NewApiUser<T>) -> Result<ApiUserInfo<T>, StoreError> {
         insert_into(api_user::dsl::api_user)
             .values((
@@ -231,6 +234,7 @@ where
         Ok(ApiUserStore::get(self, &user.id, false).await?.unwrap())
     }
 
+    #[instrument(name = "ApiUserStore::update", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn update(
         &self,
         user: NewApiUser<T>,
@@ -258,6 +262,7 @@ where
         }
     }
 
+    #[instrument(name = "ApiUserStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(&self, id: &TypedUuid<UserId>) -> Result<Option<ApiUserInfo<T>>, StoreError> {
         let _ = update(api_user::dsl::api_user)
             .filter(api_user::id.eq(id.into_untyped_uuid()))
@@ -277,6 +282,7 @@ impl<T> ApiKeyStore<T> for PostgresStore
 where
     T: Permission,
 {
+    #[instrument(name = "ApiKeyStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<ApiKeyId>,
@@ -298,6 +304,7 @@ where
         Ok(result.map(|key| key.into()))
     }
 
+    #[instrument(name = "ApiKeyStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: ApiKeyFilter,
@@ -351,6 +358,7 @@ where
         Ok(results.into_iter().map(|token| token.into()).collect())
     }
 
+    #[instrument(name = "ApiKeyStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, key: NewApiKey<T>) -> Result<ApiKey<T>, StoreError> {
         let key_m: ApiKeyModel<T> = insert_into(api_key::dsl::api_key)
             .values((
@@ -366,6 +374,7 @@ where
         Ok(key_m.into())
     }
 
+    #[instrument(name = "ApiKeyStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(&self, id: &TypedUuid<ApiKeyId>) -> Result<Option<ApiKey<T>>, StoreError> {
         let _ = update(api_key::dsl::api_key)
             .filter(api_key::id.eq(id.into_untyped_uuid()))
@@ -379,6 +388,7 @@ where
 
 #[async_trait]
 impl ApiUserContactEmailStore for PostgresStore {
+    #[instrument(name = "ApiUserContactEmailStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<UserContactEmailId>,
@@ -397,6 +407,7 @@ impl ApiUserContactEmailStore for PostgresStore {
         Ok(user.into_iter().nth(0))
     }
 
+    #[instrument(name = "ApiUserContactEmailStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: ApiUserContactEmailFilter,
@@ -445,6 +456,7 @@ impl ApiUserContactEmailStore for PostgresStore {
             .collect())
     }
 
+    #[instrument(name = "ApiUserContactEmailStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(
         &self,
         new_contact_email: NewApiUserContactEmail,
@@ -466,6 +478,7 @@ impl ApiUserContactEmailStore for PostgresStore {
         Ok(contact_email_model.into())
     }
 
+    #[instrument(name = "ApiUserContactEmailStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<UserContactEmailId>,
@@ -482,6 +495,7 @@ impl ApiUserContactEmailStore for PostgresStore {
 
 #[async_trait]
 impl ApiUserProviderStore for PostgresStore {
+    #[instrument(name = "ApiUserProviderStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<UserProviderId>,
@@ -503,6 +517,7 @@ impl ApiUserProviderStore for PostgresStore {
         Ok(user.into_iter().nth(0))
     }
 
+    #[instrument(name = "ApiUserProviderStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: ApiUserProviderFilter,
@@ -562,6 +577,7 @@ impl ApiUserProviderStore for PostgresStore {
             .collect())
     }
 
+    #[instrument(name = "ApiUserProviderStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, provider: NewApiUserProvider) -> Result<ApiUserProvider, StoreError> {
         tracing::trace!(id = ?provider.id, api_user_id = ?provider.user_id, provider = ?provider, "Inserting user provider");
 
@@ -587,6 +603,7 @@ impl ApiUserProviderStore for PostgresStore {
         Ok(provider_m.into())
     }
 
+    #[instrument(name = "ApiUserProviderStore::transfer", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn transfer(
         &self,
         provider: NewApiUserProvider,
@@ -604,6 +621,7 @@ impl ApiUserProviderStore for PostgresStore {
         Ok(provider_m.into())
     }
 
+    #[instrument(name = "ApiUserProviderStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<UserProviderId>,
@@ -621,6 +639,7 @@ impl ApiUserProviderStore for PostgresStore {
 
 #[async_trait]
 impl AccessTokenStore for PostgresStore {
+    #[instrument(name = "AccessTokenStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<AccessTokenId>,
@@ -642,6 +661,7 @@ impl AccessTokenStore for PostgresStore {
         Ok(result.map(|token| token.into()))
     }
 
+    #[instrument(name = "AccessTokenStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: AccessTokenFilter,
@@ -683,6 +703,7 @@ impl AccessTokenStore for PostgresStore {
         Ok(results.into_iter().map(|token| token.into()).collect())
     }
 
+    #[instrument(name = "AccessTokenStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, token: NewAccessToken) -> Result<AccessToken, StoreError> {
         let token_m: ApiUserAccessTokenModel =
             insert_into(api_user_access_token::dsl::api_user_access_token)
@@ -704,6 +725,7 @@ impl AccessTokenStore for PostgresStore {
 
 #[async_trait]
 impl LoginAttemptStore for PostgresStore {
+    #[instrument(name = "LoginAttemptStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<LoginAttemptId>,
@@ -720,6 +742,7 @@ impl LoginAttemptStore for PostgresStore {
         Ok(result.map(|attempt| attempt.into()))
     }
 
+    #[instrument(name = "LoginAttemptStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: LoginAttemptFilter,
@@ -778,6 +801,7 @@ impl LoginAttemptStore for PostgresStore {
         Ok(results.into_iter().map(|model| model.into()).collect())
     }
 
+    #[instrument(name = "LoginAttemptStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, attempt: NewLoginAttempt) -> Result<LoginAttempt, StoreError> {
         let attempt_m: LoginAttemptModel = insert_into(login_attempt::dsl::login_attempt)
             .values((
@@ -816,6 +840,7 @@ impl LoginAttemptStore for PostgresStore {
         Ok(attempt_m.into())
     }
 
+    #[instrument(name = "LoginAttemptStore::update_if_state", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn update_if_state(
         &self,
         attempt: NewLoginAttempt,
@@ -853,6 +878,7 @@ impl LoginAttemptStore for PostgresStore {
 
 #[async_trait]
 impl OAuthClientStore for PostgresStore {
+    #[instrument(name = "OAuthClientStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<OAuthClientId>,
@@ -871,6 +897,7 @@ impl OAuthClientStore for PostgresStore {
         Ok(client.into_iter().nth(0))
     }
 
+    #[instrument(name = "OAuthClientStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: OAuthClientFilter,
@@ -959,6 +986,7 @@ impl OAuthClientStore for PostgresStore {
         Ok(clients)
     }
 
+    #[instrument(name = "OAuthClientStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, client: NewOAuthClient) -> Result<OAuthClient, StoreError> {
         let client_m: OAuthClientModel = insert_into(oauth_client::dsl::oauth_client)
             .values(oauth_client::id.eq(client.id.into_untyped_uuid()))
@@ -968,6 +996,7 @@ impl OAuthClientStore for PostgresStore {
         Ok(client_m.into())
     }
 
+    #[instrument(name = "OAuthClientStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<OAuthClientId>,
@@ -987,6 +1016,7 @@ impl<T> ServiceAccountStore<T> for PostgresStore
 where
     T: Permission,
 {
+    #[instrument(name = "ServiceAccountStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<OAuthClientId>,
@@ -1000,6 +1030,7 @@ where
         Ok(account.map(|account| account.into()))
     }
 
+    #[instrument(name = "ServiceAccountStore::create", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn create(&self, account: NewServiceAccount<T>) -> Result<ServiceAccount<T>, StoreError> {
         let account_m: ServiceAccountModel<T> = insert_into(service_account::dsl::service_account)
             .values((
@@ -1012,6 +1043,7 @@ where
         Ok(account_m.into())
     }
 
+    #[instrument(name = "ServiceAccountStore::update", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn update(
         &self,
         account: NewServiceAccount<T>,
@@ -1035,6 +1067,7 @@ where
 
 #[async_trait]
 impl ServiceAccountTokenStore for PostgresStore {
+    #[instrument(name = "ServiceAccountTokenStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<ServiceAccountTokenId>,
@@ -1056,6 +1089,7 @@ impl ServiceAccountTokenStore for PostgresStore {
         Ok(token.map(|token| token.into()))
     }
 
+    #[instrument(name = "ServiceAccountTokenStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: ServiceAccountTokenFilter,
@@ -1094,6 +1128,7 @@ impl ServiceAccountTokenStore for PostgresStore {
         Ok(tokens.into_iter().map(|token| token.into()).collect())
     }
 
+    #[instrument(name = "ServiceAccountTokenStore::create", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn create(
         &self,
         token: NewServiceAccountToken,
@@ -1112,6 +1147,7 @@ impl ServiceAccountTokenStore for PostgresStore {
         Ok(token_m.into())
     }
 
+    #[instrument(name = "ServiceAccountTokenStore::revoke", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn revoke(
         &self,
         id: &TypedUuid<ServiceAccountTokenId>,
@@ -1131,6 +1167,7 @@ impl ServiceAccountTokenStore for PostgresStore {
 
 #[async_trait]
 impl OAuthClientKeyStore for PostgresStore {
+    #[instrument(name = "OAuthClientKeyStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<OAuthClientKeyId>,
@@ -1150,6 +1187,7 @@ impl OAuthClientKeyStore for PostgresStore {
         Ok(key.into_iter().nth(0))
     }
 
+    #[instrument(name = "OAuthClientKeyStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: OAuthClientKeyFilter,
@@ -1198,6 +1236,7 @@ impl OAuthClientKeyStore for PostgresStore {
         Ok(results.into_iter().map(|key| key.into()).collect())
     }
 
+    #[instrument(name = "OAuthClientKeyStore::insert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn insert(&self, key: NewOAuthClientKey) -> Result<OAuthClientKey, StoreError> {
         let key_m: OAuthClientKeyModel = insert_into(oauth_client_key::dsl::oauth_client_key)
             .values((
@@ -1212,6 +1251,7 @@ impl OAuthClientKeyStore for PostgresStore {
         Ok(key_m.into())
     }
 
+    #[instrument(name = "OAuthClientKeyStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<OAuthClientKeyId>,
@@ -1229,6 +1269,7 @@ impl OAuthClientKeyStore for PostgresStore {
 
 #[async_trait]
 impl OAuthClientAssertionStore for PostgresStore {
+    #[instrument(name = "OAuthClientAssertionStore::record", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn record(
         &self,
         assertion: NewOAuthClientAssertion,
@@ -1247,6 +1288,7 @@ impl OAuthClientAssertionStore for PostgresStore {
         Ok(assertion_m.into())
     }
 
+    #[instrument(name = "OAuthClientAssertionStore::delete_expired", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete_expired(&self, before: DateTime<Utc>) -> Result<usize, StoreError> {
         Ok(
             diesel::delete(oauth_client_assertion::dsl::oauth_client_assertion)
@@ -1259,6 +1301,7 @@ impl OAuthClientAssertionStore for PostgresStore {
 
 #[async_trait]
 impl OAuthClientSecretStore for PostgresStore {
+    #[instrument(name = "OAuthClientSecretStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, secret: NewOAuthClientSecret) -> Result<OAuthClientSecret, StoreError> {
         let secret_m: OAuthClientSecretModel =
             insert_into(oauth_client_secret::dsl::oauth_client_secret)
@@ -1274,6 +1317,7 @@ impl OAuthClientSecretStore for PostgresStore {
         Ok(secret_m.into())
     }
 
+    #[instrument(name = "OAuthClientSecretStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<OAuthSecretId>,
@@ -1299,6 +1343,7 @@ impl OAuthClientSecretStore for PostgresStore {
 
 #[async_trait]
 impl OAuthClientRedirectUriStore for PostgresStore {
+    #[instrument(name = "OAuthClientRedirectUriStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(
         &self,
         redirect_uri: NewOAuthClientRedirectUri,
@@ -1317,6 +1362,7 @@ impl OAuthClientRedirectUriStore for PostgresStore {
         Ok(redirect_uri_m.into())
     }
 
+    #[instrument(name = "OAuthClientRedirectUriStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<OAuthRedirectUriId>,
@@ -1342,6 +1388,7 @@ impl OAuthClientRedirectUriStore for PostgresStore {
 
 #[async_trait]
 impl MagicLinkStore for PostgresStore {
+    #[instrument(name = "MagicLinkStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<MagicLinkId>,
@@ -1361,6 +1408,7 @@ impl MagicLinkStore for PostgresStore {
         Ok(client.into_iter().nth(0))
     }
 
+    #[instrument(name = "MagicLinkStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: MagicLinkFilter,
@@ -1452,6 +1500,7 @@ impl MagicLinkStore for PostgresStore {
         Ok(clients)
     }
 
+    #[instrument(name = "MagicLinkStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, client: NewMagicLink) -> Result<MagicLink, StoreError> {
         let client_m: MagicLinkModel = insert_into(magic_link_client::table)
             .values(magic_link_client::id.eq(client.id.into_untyped_uuid()))
@@ -1461,6 +1510,7 @@ impl MagicLinkStore for PostgresStore {
         Ok(client_m.into())
     }
 
+    #[instrument(name = "MagicLinkStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(&self, id: &TypedUuid<MagicLinkId>) -> Result<Option<MagicLink>, StoreError> {
         let _ = update(magic_link_client::table)
             .filter(magic_link_client::id.eq(id.into_untyped_uuid()))
@@ -1474,6 +1524,7 @@ impl MagicLinkStore for PostgresStore {
 
 #[async_trait]
 impl MagicLinkSecretStore for PostgresStore {
+    #[instrument(name = "MagicLinkSecretStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, secret: NewMagicLinkSecret) -> Result<MagicLinkSecret, StoreError> {
         let secret_m: MagicLinkSecretModel = insert_into(magic_link_client_secret::table)
             .values((
@@ -1488,6 +1539,7 @@ impl MagicLinkSecretStore for PostgresStore {
         Ok(secret_m.into())
     }
 
+    #[instrument(name = "MagicLinkSecretStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<MagicLinkSecretId>,
@@ -1513,6 +1565,7 @@ impl MagicLinkSecretStore for PostgresStore {
 
 #[async_trait]
 impl MagicLinkRedirectUriStore for PostgresStore {
+    #[instrument(name = "MagicLinkRedirectUriStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(
         &self,
         redirect_uri: NewMagicLinkRedirectUri,
@@ -1531,6 +1584,7 @@ impl MagicLinkRedirectUriStore for PostgresStore {
         Ok(redirect_uri_m.into())
     }
 
+    #[instrument(name = "MagicLinkRedirectUriStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<MagicLinkRedirectUriId>,
@@ -1556,6 +1610,7 @@ impl MagicLinkRedirectUriStore for PostgresStore {
 
 #[async_trait]
 impl MagicLinkAttemptStore for PostgresStore {
+    #[instrument(name = "MagicLinkAttemptStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<MagicLinkAttemptId>,
@@ -1572,6 +1627,7 @@ impl MagicLinkAttemptStore for PostgresStore {
         Ok(result.map(|attempt| attempt.into()))
     }
 
+    #[instrument(name = "MagicLinkAttemptStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: MagicLinkAttemptFilter,
@@ -1631,6 +1687,7 @@ impl MagicLinkAttemptStore for PostgresStore {
         Ok(results.into_iter().map(|model| model.into()).collect())
     }
 
+    #[instrument(name = "MagicLinkAttemptStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, attempt: NewMagicLinkAttempt) -> Result<MagicLinkAttempt, StoreError> {
         let attempt_m: MagicLinkAttemptModel = insert_into(magic_link_attempt::table)
             .values((
@@ -1657,6 +1714,7 @@ impl MagicLinkAttemptStore for PostgresStore {
         Ok(attempt_m.into())
     }
 
+    #[instrument(name = "MagicLinkAttemptStore::transition", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn transition(
         &self,
         id: &TypedUuid<MagicLinkAttemptId>,
@@ -1686,6 +1744,7 @@ impl<T> AccessGroupStore<T> for PostgresStore
 where
     T: Permission,
 {
+    #[instrument(name = "AccessGroupStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<AccessGroupId>,
@@ -1705,6 +1764,7 @@ where
         Ok(client.into_iter().nth(0))
     }
 
+    #[instrument(name = "AccessGroupStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: AccessGroupFilter,
@@ -1738,6 +1798,7 @@ where
         Ok(results.into_iter().map(|model| model.into()).collect())
     }
 
+    #[instrument(name = "AccessGroupStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, group: &NewAccessGroup<T>) -> Result<AccessGroup<T>, StoreError> {
         let group_m: AccessGroupModel<T> = insert_into(access_groups::dsl::access_groups)
             .values((
@@ -1758,6 +1819,7 @@ where
         Ok(group_m.into())
     }
 
+    #[instrument(name = "AccessGroupStore::update", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn update(
         &self,
         group: &NewAccessGroup<T>,
@@ -1778,6 +1840,7 @@ where
         Ok(group_m.map(|group| group.into()))
     }
 
+    #[instrument(name = "AccessGroupStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(
         &self,
         id: &TypedUuid<AccessGroupId>,
@@ -1797,7 +1860,7 @@ where
 
 #[async_trait]
 impl MapperStore for PostgresStore {
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "MapperStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<MapperId>,
@@ -1821,7 +1884,7 @@ impl MapperStore for PostgresStore {
         Ok(client.into_iter().nth(0))
     }
 
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "MapperStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: MapperFilter,
@@ -1865,7 +1928,7 @@ impl MapperStore for PostgresStore {
         Ok(results.into_iter().map(|model| model.into()).collect())
     }
 
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "MapperStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, new_mapper: &NewMapper) -> Result<Mapper, StoreError> {
         tracing::trace!("Upserting mapper");
 
@@ -1926,7 +1989,7 @@ impl MapperStore for PostgresStore {
         Ok(mapper_m.into())
     }
 
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "MapperStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(&self, id: &TypedUuid<MapperId>) -> Result<Option<Mapper>, StoreError> {
         tracing::trace!("Deleting mapper");
 
@@ -1942,7 +2005,7 @@ impl MapperStore for PostgresStore {
 
 #[async_trait]
 impl MapperEventStore for PostgresStore {
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "MapperEventStore::record", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn record(&self, event: &NewMapperEvent) -> Result<MapperEvent, StoreError> {
         tracing::trace!("Recording mapper event");
 
@@ -1961,7 +2024,7 @@ impl MapperEventStore for PostgresStore {
         Ok(model.into())
     }
 
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "MapperEventStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: MapperEventFilter,
@@ -2006,7 +2069,7 @@ impl MapperEventStore for PostgresStore {
 
 #[async_trait]
 impl LinkRequestStore for PostgresStore {
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "LinkRequestStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(
         &self,
         id: &TypedUuid<LinkRequestId>,
@@ -2031,7 +2094,7 @@ impl LinkRequestStore for PostgresStore {
         Ok(client.into_iter().nth(0))
     }
 
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "LinkRequestStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filter: LinkRequestFilter,
@@ -2087,7 +2150,7 @@ impl LinkRequestStore for PostgresStore {
         Ok(results.into_iter().map(|model| model.into()).collect())
     }
 
-    #[instrument(skip(self), err(Debug))]
+    #[instrument(name = "LinkRequestStore::upsert", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn upsert(&self, request: &NewLinkRequest) -> Result<LinkRequest, StoreError> {
         tracing::trace!("Upserting link request");
 

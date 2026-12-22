@@ -5,6 +5,7 @@
 use newtype_uuid::TypedUuid;
 use oauth2::CsrfToken;
 use std::sync::Arc;
+use tracing::instrument;
 use v_model::{
     LoginAttempt, LoginAttemptId, LoginAttemptState, NewLoginAttempt, OAuthClientId,
     storage::{ListPagination, LoginAttemptFilter, LoginAttemptStore, StoreError},
@@ -32,6 +33,7 @@ where
         self.storage = storage;
     }
 
+    #[instrument(name = "LoginContext::create_login_attempt", skip_all)]
     pub async fn create_login_attempt(
         &self,
         attempt: NewLoginAttempt,
@@ -39,6 +41,7 @@ where
         LoginAttemptStore::upsert(&*self.storage, attempt).await
     }
 
+    #[instrument(name = "LoginContext::set_login_provider_authz_code", skip_all)]
     pub async fn set_login_provider_authz_code(
         &self,
         attempt: LoginAttempt,
@@ -52,6 +55,7 @@ where
         LoginAttemptStore::update_if_state(&*self.storage, update, LoginAttemptState::New).await
     }
 
+    #[instrument(name = "LoginContext::get_login_attempt", skip_all)]
     pub async fn get_login_attempt(
         &self,
         id: &TypedUuid<LoginAttemptId>,
@@ -59,6 +63,7 @@ where
         LoginAttemptStore::get(&*self.storage, id).await
     }
 
+    #[instrument(name = "LoginContext::get_login_attempt_for_code", skip_all)]
     pub async fn get_login_attempt_for_code(
         &self,
         code: &str,
@@ -89,6 +94,7 @@ where
     /// concurrent request (i.e., the state is no longer `RemoteAuthenticated`).
     /// This must be called before exchanging the authorization code with the remote
     /// provider to prevent the same code from being used twice (RFC 6749 §4.1.2).
+    #[instrument(name = "LoginContext::claim_login_attempt", skip_all)]
     pub async fn claim_login_attempt(
         &self,
         attempt: LoginAttempt,
@@ -106,6 +112,7 @@ where
 
     /// Look up a login attempt by the v-api-issued device code and the client
     /// id. Returns `None` if no matching attempt is found.
+    #[instrument(name = "LoginContext::get_login_attempt_for_device_code", skip_all)]
     pub async fn get_login_attempt_for_device_code(
         &self,
         device_code: &str,
@@ -134,6 +141,7 @@ where
     /// Atomically claim a device flow login attempt by transitioning it from `New`
     /// to `Complete`. Device flow attempts skip the `RemoteAuthenticated` state
     /// because the API server proxies both the authorization and token exchange.
+    #[instrument(name = "LoginContext::claim_device_login_attempt", skip_all)]
     pub async fn claim_device_login_attempt(
         &self,
         attempt: LoginAttempt,
@@ -144,6 +152,7 @@ where
         LoginAttemptStore::update_if_state(&*self.storage, update, LoginAttemptState::New).await
     }
 
+    #[instrument(name = "LoginContext::fail_login_attempt", skip_all)]
     pub async fn fail_login_attempt(
         &self,
         attempt: LoginAttempt,
