@@ -10,6 +10,7 @@
 ## Crates
 
 - `v-api` - Dropshot endpoint, context, authentication, and authorization framework for the v-api service.
+- `v-api-endpoint` - Procedural macro that wraps the dropshot `endpoint` attribute to run handlers in a tracing request span. Re-exported as `v_api::endpoint`.
 - `v-api-param` - Configuration parameter helpers for inline strings or file-backed secret values.
 - `v-api-permission-derive` - Procedural macro for deriving v-api permission traits on application enums.
 - `v-model` - Shared data models, Diesel schema, migrations, storage traits, and Postgres implementations.
