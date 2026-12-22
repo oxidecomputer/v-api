@@ -438,6 +438,8 @@ fn from_system_permission_tokens(
                         VPermission::ManageApiUsers(inner) => Self::ManageApiUsers(inner),
                         VPermission::ManageApiUsersAssigned => Self::ManageApiUsersAssigned,
                         VPermission::ManageApiUsersAll => Self::ManageApiUsersAll,
+                        VPermission::RevokeApiUserSessions(inner) => Self::RevokeApiUserSessions(inner),
+                        VPermission::RevokeApiUserSessionsSelf => Self::RevokeApiUserSessionsSelf,
 
                         VPermission::CreateApiKey(inner) => Self::CreateApiKey(inner),
                         VPermission::CreateApiKeySelf => Self::CreateApiKeySelf,
@@ -576,6 +578,7 @@ fn system_permission_tokens() -> TokenStream {
             GetApiUsersAll,
             #[v_api(
                 contract(kind = append, variant = ManageApiUsers),
+                implies(variant = RevokeApiUserSessions),
                 scope(to = "user:info:w")
             )]
             ManageApiUser(newtype_uuid::TypedUuid<v_model::UserId>),
@@ -594,9 +597,17 @@ fn system_permission_tokens() -> TokenStream {
                 implies(variant = ManageApiUser),
                 implies(variant = ManageApiUsers),
                 implies(variant = ManageApiUsersAssigned),
+                implies(variant = RevokeApiUserSessions),
                 scope(to = "user:info:w", from = "user:info:w")
             )]
             ManageApiUsersAll,
+            #[v_api(scope(to = "user:session:w"))]
+            RevokeApiUserSessions(newtype_uuid::TypedUuid<v_model::UserId>),
+            #[v_api(
+                expand(kind = replace, variant = RevokeApiUserSessions, source = actor, field = id),
+                scope(to = "user:session:w", from = "user:session:w")
+            )]
+            RevokeApiUserSessionsSelf,
             #[v_api(scope(to = "user:token:w"))]
             CreateApiKey(newtype_uuid::TypedUuid<v_model::UserId>),
             #[v_api(
@@ -1410,6 +1421,26 @@ fn permission_storage_implies_tokens(
             branches.push(quote! {
                 (#permission_type::#set_ident(held_set), #permission_type::#set_ident(target_set)) => target_set.is_subset(held_set)
             });
+
+            // A set also implies whatever each of its values implies. Stored permissions are
+            // contracted into sets. Without this a held set would lose the implications of its
+            // single value variant.
+            for (implier, implied) in &implies_settings {
+                let implied_ident = &implied.variant;
+                let implied_field_count = variant_field_counts
+                    .get(&implied_ident.to_string())
+                    .copied()
+                    .unwrap_or(0);
+
+                if implier.ident == *specific_ident
+                    && implier.fields.len() == 1
+                    && implied_field_count == 1
+                {
+                    branches.push(quote! {
+                        (#permission_type::#set_ident(held_set), #permission_type::#implied_ident(id)) => held_set.contains(id)
+                    });
+                }
+            }
         }
     }
 

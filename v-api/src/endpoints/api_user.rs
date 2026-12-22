@@ -17,7 +17,8 @@ use tap::TapFallible;
 use tracing::instrument;
 use uuid::Uuid;
 use v_model::{
-    AccessGroupId, ApiKeyId, ApiUser, ApiUserContactEmail, ApiUserProvider, NewApiKey, UserId,
+    AccessGroupId, AccessToken, ApiKeyId, ApiUser, ApiUserContactEmail, ApiUserProvider, NewApiKey,
+    UserId,
     permissions::{Caller, Permission, PermissionStorage, Permissions},
     storage::{ApiUserFilter, ApiUserProviderFilter, ListPagination},
 };
@@ -75,7 +76,7 @@ where
 /// Retrieves the currently authenticated user's information.
 ///
 /// Returns the user's details along with their associated identity providers.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn get_self_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
 ) -> Result<HttpResponseOk<GetUserResponse<U>>, HttpError>
@@ -105,7 +106,7 @@ where
 /// Retrieves a specific API user by their unique identifier.
 ///
 /// Returns the user's details along with their associated identity providers.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn get_api_user_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: Path<ApiUserPath>,
@@ -140,7 +141,7 @@ pub struct CallerResponse<T> {
 /// Lists all API users in the system.
 ///
 /// Returns a collection of all users along with their associated identity providers.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_user_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
 ) -> Result<HttpResponseOk<Vec<GetUserResponse<U>>>, HttpError>
@@ -198,11 +199,75 @@ pub struct ApiUserPath {
     user_id: TypedUuid<UserId>,
 }
 
+/// List all sessions for a user.
+///
+/// Returns a list of sessions.
+#[instrument(skip_all, err(Debug))]
+pub async fn list_api_user_sessions_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: ApiUserPath,
+) -> Result<HttpResponseOk<Vec<AccessToken>>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    list_api_user_sessions_inner(ctx, caller, path).await
+}
+
+#[instrument(skip(ctx))]
+pub async fn list_api_user_sessions_inner<T>(
+    ctx: &VContext<T>,
+    caller: Caller<T>,
+    path: ApiUserPath,
+) -> Result<HttpResponseOk<Vec<AccessToken>>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let tokens = ctx.user.list_access_tokens(&caller, &path.user_id).await?;
+    Ok(HttpResponseOk(tokens))
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RevokedResponse {
+    count: usize,
+}
+
+/// Revoke all sessions for a user.
+///
+/// Returns the number of sessions that were revoked.
+#[instrument(skip_all, err(Debug))]
+pub async fn logout_api_user_op<T>(
+    rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
+    path: ApiUserPath,
+) -> Result<HttpResponseOk<RevokedResponse>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let (ctx, caller) = rqctx.as_ctx().await?;
+    logout_api_user_inner(ctx, caller, path).await
+}
+
+#[instrument(skip(ctx))]
+pub async fn logout_api_user_inner<T>(
+    ctx: &VContext<T>,
+    caller: Caller<T>,
+    path: ApiUserPath,
+) -> Result<HttpResponseOk<RevokedResponse>, HttpError>
+where
+    T: VAppPermission + PermissionStorage,
+{
+    let count = ctx
+        .user
+        .revoke_access_tokens(&caller, &path.user_id)
+        .await?;
+    Ok(HttpResponseOk(RevokedResponse { count }))
+}
+
 /// Lists all API tokens for a specific user.
 ///
 /// Returns a collection of API tokens associated with the specified user,
 /// including their permissions.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_user_tokens_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -310,7 +375,7 @@ pub struct InitialApiKeyResponse<T> {
 /// Generates a new API token with optional permissions and an expiration date.
 /// Returns the newly created token including the plaintext token value, which
 /// is only available at creation time and cannot be retrieved later.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn create_api_user_token_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -379,7 +444,7 @@ pub struct ApiUserTokenPath {
 ///
 /// Returns the token's metadata including its permissions and creation timestamp.
 /// Note: The actual token value is not returned as it is only available at creation time.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn get_api_user_token_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserTokenPath,
@@ -417,7 +482,7 @@ where
 ///
 /// Permanently invalidates the specified API token, preventing any further
 /// authentication attempts using that token. Returns the deleted token's metadata.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn delete_api_user_token_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserTokenPath,
@@ -556,7 +621,7 @@ pub struct AddGroupBody {
 /// Adds an API user to an access group.
 ///
 /// Returns the updated user information.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn add_api_user_to_group_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserPath,
@@ -591,7 +656,7 @@ pub struct ApiUserRemoveGroupPath {
 /// Removes an API user from an access group.
 ///
 /// Returns the updated user information.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn remove_api_user_from_group_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserRemoveGroupPath,
@@ -624,7 +689,7 @@ pub struct ApiUserGroupPath {
 /// Lists all API users that are members of a specific access group.
 ///
 /// Returns a collection of users who belong to the specified group.
-#[instrument(skip(rqctx), err(Debug))]
+#[instrument(skip_all, err(Debug))]
 pub async fn list_api_users_for_group_op<T, U>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: ApiUserGroupPath,
@@ -767,11 +832,12 @@ mod tests {
     use mockall::predicate::eq;
     use newtype_uuid::TypedUuid;
     use v_model::{
-        ApiKey, ApiUser, ApiUserContactEmail, ApiUserInfo, ApiUserProvider, UserId,
+        AccessToken, ApiKey, ApiUser, ApiUserContactEmail, ApiUserInfo, ApiUserProvider, UserId,
         permissions::{Caller, PermissionStorage, Permissions, Principal},
         storage::{
-            ApiKeyFilter, ListPagination, MockApiKeyStore, MockApiUserContactEmailStore,
-            MockApiUserProviderStore, MockApiUserStore, MockOAuthClientStore, StoreError,
+            AccessTokenFilter, ApiKeyFilter, ListPagination, MockAccessTokenStore, MockApiKeyStore,
+            MockApiUserContactEmailStore, MockApiUserProviderStore, MockApiUserStore,
+            MockOAuthClientStore, StoreError,
         },
     };
 
@@ -783,8 +849,9 @@ mod tests {
         endpoints::api_user::{
             ApiKeyCreateParams, ApiUserEmailUpdateParams, ApiUserPath, ApiUserPermissionParams,
             ApiUserTokenPath, add_api_user_permission_inner, create_api_user_token_inner,
-            delete_api_user_token_inner, get_api_user_token_inner, list_api_user_tokens_inner,
-            remove_api_user_permission_inner, set_api_user_contact_email_inner,
+            delete_api_user_token_inner, get_api_user_token_inner, list_api_user_sessions_inner,
+            list_api_user_tokens_inner, logout_api_user_inner, remove_api_user_permission_inner,
+            set_api_user_contact_email_inner,
         },
         permissions::{VPermission, VPermissionResponse},
         util::tests::get_status,
@@ -1772,5 +1839,118 @@ mod tests {
         )
         .await;
         assert_eq!(get_status(&resp), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_list_api_user_sessions_permissions() {
+        let api_user_id = TypedUuid::new_v4();
+        let session = AccessToken {
+            id: TypedUuid::new_v4(),
+            user_id: api_user_id,
+            revoked_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+
+        let mut token_store = MockAccessTokenStore::new();
+        token_store
+            .expect_list()
+            .withf(move |filter: &AccessTokenFilter, _| {
+                filter.api_user_id == Some(vec![api_user_id]) && filter.revoked
+            })
+            .times(1)
+            .returning(move |_, _| Ok(vec![session.clone()]));
+
+        let mut storage = MockStorage::new();
+        storage.access_token_store = Some(Arc::new(token_store));
+        let ctx = mock_context(Arc::new(storage)).await;
+
+        let no_permissions = caller_with(vec![]);
+        let resp = list_api_user_sessions_inner(
+            &ctx,
+            no_permissions,
+            ApiUserPath {
+                user_id: api_user_id,
+            },
+        )
+        .await;
+        assert_eq!(get_status(&resp), StatusCode::FORBIDDEN);
+
+        let can_read = caller_with(vec![VPermission::GetApiUser(api_user_id)]);
+        let resp = list_api_user_sessions_inner(
+            &ctx,
+            can_read,
+            ApiUserPath {
+                user_id: api_user_id,
+            },
+        )
+        .await;
+        assert_eq!(get_status(&resp), StatusCode::OK);
+        assert_eq!(1, resp.unwrap().0.len());
+    }
+
+    #[tokio::test]
+    async fn test_logout_api_user_permissions() {
+        let api_user_id = TypedUuid::new_v4();
+        let other_user_id = TypedUuid::new_v4();
+
+        let forbidden = [
+            VPermission::GetApiUser(api_user_id),
+            VPermission::RevokeApiUserSessions(other_user_id),
+            VPermission::ManageApiUser(other_user_id),
+            VPermission::ManageApiUsers(BTreeSet::from([other_user_id])),
+        ];
+        let allowed = [
+            VPermission::RevokeApiUserSessions(api_user_id),
+            VPermission::ManageApiUser(api_user_id),
+            VPermission::ManageApiUsers(BTreeSet::from([api_user_id])),
+            VPermission::ManageApiUsersAll,
+        ];
+
+        // Expecting one revoke per allowed caller also proves that no forbidden call reached
+        // storage
+        let mut token_store = MockAccessTokenStore::new();
+        token_store
+            .expect_revoke()
+            .withf(move |filter: &AccessTokenFilter| filter.api_user_id == Some(vec![api_user_id]))
+            .times(allowed.len())
+            .returning(|_| Ok(3));
+
+        let mut storage = MockStorage::new();
+        storage.access_token_store = Some(Arc::new(token_store));
+        let ctx = mock_context(Arc::new(storage)).await;
+
+        for permission in forbidden {
+            let resp = logout_api_user_inner(
+                &ctx,
+                caller_with(vec![permission.clone()]),
+                ApiUserPath {
+                    user_id: api_user_id,
+                },
+            )
+            .await;
+            assert_eq!(
+                get_status(&resp),
+                StatusCode::FORBIDDEN,
+                "{permission:?} was allowed"
+            );
+        }
+
+        for permission in allowed {
+            let resp = logout_api_user_inner(
+                &ctx,
+                caller_with(vec![permission.clone()]),
+                ApiUserPath {
+                    user_id: api_user_id,
+                },
+            )
+            .await;
+            assert_eq!(
+                get_status(&resp),
+                StatusCode::OK,
+                "{permission:?} was refused"
+            );
+            assert_eq!(3, resp.unwrap().0.count);
+        }
     }
 }

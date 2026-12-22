@@ -25,9 +25,13 @@ pub enum VPermission {}
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use newtype_uuid::TypedUuid;
     use std::collections::{BTreeSet, HashSet};
-    use v_model::permissions::{PermissionStorage, Permissions};
+    use v_model::{
+        ApiUser,
+        permissions::{PermissionStorage, Permissions},
+    };
 
     use super::VPermission;
 
@@ -108,6 +112,28 @@ mod tests {
         let remaining = VPermission::contract(&stored.without(&VPermission::GetApiUserSelf));
         assert!(!remaining.iter().any(|p| p == &VPermission::GetApiUserSelf));
         assert!(remaining.iter().any(|p| p == &VPermission::GetGroupsJoined));
+    }
+
+    /// Revoking sessions for oneself resolves to revoking the sessions of the holder and of no
+    /// other user
+    #[test]
+    fn revoking_own_sessions_resolves_to_the_actor() {
+        let actor = ApiUser {
+            id: TypedUuid::new_v4(),
+            permissions: Permissions::new(),
+            groups: BTreeSet::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            deleted_at: None,
+            generation: 0,
+        };
+        let held: Permissions<VPermission> = vec![VPermission::RevokeApiUserSessionsSelf].into();
+
+        let expanded = VPermission::expand(&held, Some(&actor), Some(&held), &Default::default());
+
+        assert!(expanded.can(&VPermission::RevokeApiUserSessions(actor.id)));
+        assert!(!expanded.can(&VPermission::RevokeApiUserSessions(TypedUuid::new_v4())));
+        assert!(!expanded.can(&VPermission::ManageApiUser(actor.id)));
     }
 
     /// Without an actor the permissions that need one resolve to nothing, while value sets and
