@@ -16,6 +16,7 @@ prometheus = [
     "metrics",
     "metrics-exporter-prometheus"
 ]
+slog = ["dep:slog"]
 
 [dependencies]
 metrics = { workspace = true, optional = true }
@@ -24,7 +25,16 @@ opentelemetry = { workspace = true, optional = true }
 opentelemetry-appender-tracing = { workspace = true, optional = true }
 opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
+slog = { workspace = true, features = ["dynamic-keys"], optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+dropshot = { workspace = true }
+reqwest = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

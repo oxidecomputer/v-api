@@ -6,3 +6,5 @@
 pub mod opentelemetry;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
+#[cfg(feature = "slog")]
+pub mod slog;

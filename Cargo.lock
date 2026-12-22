@@ -4884,13 +4884,20 @@ dependencies = [
 name = "v-api-telemetry"
 version = "0.7.1"
 dependencies = [
+ "dropshot",
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "reqwest",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "slog",
  "thiserror 2.0.20",
+ "tokio",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
