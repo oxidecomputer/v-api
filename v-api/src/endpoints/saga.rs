@@ -11,6 +11,7 @@ use newtype_uuid::{GenericUuid, TypedUuid};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use steno::{SagaCachedState, SagaDag};
+use tracing::instrument;
 use v_model::{
     permissions::PermissionStorage,
     saga::{
@@ -110,6 +111,7 @@ fn page_params(
     }
 }
 
+#[instrument(skip_all)]
 pub async fn list_sagas_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     query: PaginationParams<SagaScanParams, SagaPageSelector>,
@@ -161,6 +163,7 @@ pub struct SagaPath {
     saga: TypedUuid<SagaId>,
 }
 
+#[instrument(skip_all)]
 pub async fn view_saga_op<T>(
     rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     path: Path<SagaPath>,

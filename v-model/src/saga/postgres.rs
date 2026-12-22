@@ -10,6 +10,7 @@ use diesel::{
     insert_into, query_dsl::QueryDsl, update,
 };
 use newtype_uuid::{GenericUuid, TypedUuid};
+use tracing::instrument;
 
 use crate::{
     saga::{
@@ -23,6 +24,7 @@ use crate::{
 
 #[async_trait]
 impl SagaStore for PostgresStore {
+    #[instrument(name = "SagaStore::get", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn get(&self, saga_id: TypedUuid<SagaId>) -> Result<Option<SagaModel>, StoreError> {
         let result = sagas::dsl::sagas
             .filter(sagas::saga_id.eq(saga_id.into_untyped_uuid()))
@@ -33,6 +35,7 @@ impl SagaStore for PostgresStore {
         Ok(result)
     }
 
+    #[instrument(name = "SagaStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filters: Vec<SagaFilter>,
@@ -128,6 +131,7 @@ impl SagaStore for PostgresStore {
         Ok(results)
     }
 
+    #[instrument(name = "SagaStore::create", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn create(&self, new_saga: NewSagaModel) -> Result<SagaModel, StoreError> {
         let saga = insert_into(sagas::dsl::sagas)
             .values((
@@ -144,6 +148,7 @@ impl SagaStore for PostgresStore {
         Ok(saga)
     }
 
+    #[instrument(name = "SagaStore::update_state", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn update_state(
         &self,
         saga_id: TypedUuid<SagaId>,
@@ -160,6 +165,7 @@ impl SagaStore for PostgresStore {
         Ok(result)
     }
 
+    #[instrument(name = "SagaStore::try_claim", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn try_claim(
         &self,
         saga_id: TypedUuid<SagaId>,
@@ -180,6 +186,7 @@ impl SagaStore for PostgresStore {
         Ok(result)
     }
 
+    #[instrument(name = "SagaStore::release_claim", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn release_claim(
         &self,
         saga_id: TypedUuid<SagaId>,
@@ -201,6 +208,7 @@ impl SagaStore for PostgresStore {
         Ok(result)
     }
 
+    #[instrument(name = "SagaStore::delete", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete(&self, saga_id: TypedUuid<SagaId>) -> Result<Option<SagaModel>, StoreError> {
         let uuid = saga_id.into_untyped_uuid();
 
@@ -223,6 +231,7 @@ impl SagaStore for PostgresStore {
 
 #[async_trait]
 impl SagaEventStore for PostgresStore {
+    #[instrument(name = "SagaEventStore::list", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn list(
         &self,
         filters: Vec<SagaEventFilter>,
@@ -285,6 +294,7 @@ impl SagaEventStore for PostgresStore {
         Ok(results)
     }
 
+    #[instrument(name = "SagaEventStore::create", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn create(&self, new_event: NewSagaEventModel) -> Result<SagaEventModel, StoreError> {
         let event = insert_into(saga_events::dsl::saga_events)
             .values((
@@ -299,6 +309,7 @@ impl SagaEventStore for PostgresStore {
         Ok(event)
     }
 
+    #[instrument(name = "SagaEventStore::delete_for_saga", skip_all, fields(otel.kind = "client", db.system.name = "postgresql"), err(Debug))]
     async fn delete_for_saga(&self, saga_id: TypedUuid<SagaId>) -> Result<u64, StoreError> {
         let count = delete(saga_events::dsl::saga_events)
             .filter(saga_events::saga_id.eq(saga_id.into_untyped_uuid()))

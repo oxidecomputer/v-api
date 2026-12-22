@@ -5,6 +5,7 @@
 use chrono::{TimeDelta, Utc};
 use newtype_uuid::{GenericUuid, TypedUuid};
 use std::{ops::Add, sync::Arc};
+use tracing::instrument;
 use v_model::{
     LinkRequest, LinkRequestId, NewLinkRequest, UserId, UserProviderId,
     permissions::Caller,
@@ -39,6 +40,7 @@ where
     }
 
     // TODO: Need a permission for this action
+    #[instrument(name = "LinkContext::get_link_request", skip_all)]
     pub async fn get_link_request(
         &self,
         id: &TypedUuid<LinkRequestId>,
@@ -46,6 +48,7 @@ where
         LinkRequestStore::get(&*self.storage, id, false, false).await
     }
 
+    #[instrument(name = "LinkContext::create_link_request_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_link_request_token(
         &self,
         caller: &Caller<T>,

@@ -179,6 +179,7 @@ impl<C> Jwt<C>
 where
     C: Debug + DeserializeOwned + Serialize,
 {
+    #[instrument(name = "Jwt::new", skip_all)]
     pub async fn new<T>(ctx: &VContext<T>, token: &str) -> Result<Self, JwtError>
     where
         T: VAppPermission,
@@ -232,6 +233,7 @@ where
     }
 
     // Extract an JWT from a Dropshot request
+    #[instrument(name = "Jwt::extract", skip_all)]
     pub async fn extract<T>(
         rqctx: &RequestContext<impl ApiContext<AppPermissions = T>>,
     ) -> Result<Self, JwtError>
@@ -281,7 +283,7 @@ impl JwtSigner {
         })
     }
 
-    #[instrument(skip(self, claims))]
+    #[instrument(name = "JwtSigner::sign", skip(self, claims))]
     pub async fn sign<C>(&self, claims: &C) -> Result<String, JwtSignerError>
     where
         C: Serialize + Debug,

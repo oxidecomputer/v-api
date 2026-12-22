@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use newtype_uuid::TypedUuid;
 use std::{collections::HashMap, sync::Arc};
 use thiserror::Error;
+use tracing::instrument;
 use v_model::{
     NewOAuthClient, NewOAuthClientAssertion, NewOAuthClientKey, NewOAuthClientRedirectUri,
     NewOAuthClientSecret, NewServiceAccount, NewServiceAccountToken, OAuthClient, OAuthClientId,
@@ -106,6 +107,7 @@ where
         self.storage = storage;
     }
 
+    #[instrument(name = "OAuthContext::create_oauth_client", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_oauth_client(
         &self,
         caller: &Caller<T>,
@@ -118,6 +120,7 @@ where
         }
     }
 
+    #[instrument(name = "OAuthContext::get_oauth_client", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_oauth_client(
         &self,
         caller: &Caller<T>,
@@ -132,6 +135,7 @@ where
         }
     }
 
+    #[instrument(name = "OAuthContext::list_oauth_clients", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_oauth_clients(
         &self,
         caller: &Caller<T>,
@@ -154,6 +158,7 @@ where
     /// Registers the public half of a key pair whose private key the client keeps and signs its
     /// client credentials assertions with. Assertions are verified against the registered public
     /// key.
+    #[instrument(name = "OAuthContext::add_oauth_client_key", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_oauth_client_key(
         &self,
         caller: &Caller<T>,
@@ -185,6 +190,7 @@ where
     /// Removes one of the client's public keys, so that assertions signed with the matching
     /// private key are no longer accepted. This does not revoke any existing tokens issued against
     /// this key.
+    #[instrument(name = "OAuthContext::delete_oauth_client_key", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_oauth_client_key(
         &self,
         caller: &Caller<T>,
@@ -208,6 +214,7 @@ where
     /// is only verified against the key on that client whose thumbprint matches the
     /// assertion's key id. By recording the assertion we are "accepting" it, after which it may
     /// never be accepted again.
+    #[instrument(name = "OAuthContext::authenticate_client", skip_all, fields(caller = ?caller.principal))]
     pub async fn authenticate_client(
         &self,
         caller: &Caller<T>,
@@ -283,6 +290,7 @@ where
     }
 
     /// List all service account tokens issued to a client that are active.
+    #[instrument(name = "OAuthContext::list_service_account_tokens", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_service_account_tokens(
         &self,
         caller: &Caller<T>,
@@ -303,6 +311,7 @@ where
     }
 
     /// Revokes one of a client's service account tokens.
+    #[instrument(name = "OAuthContext::revoke_service_account_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn revoke_service_account_token(
         &self,
         caller: &Caller<T>,
@@ -331,6 +340,7 @@ where
 
     /// Removes the records of client assertions that can no longer be accepted, returning how many
     /// were removed.
+    #[instrument(name = "OAuthContext::delete_expired_client_assertions", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_expired_client_assertions(
         &self,
         caller: &Caller<T>,
@@ -349,6 +359,7 @@ where
     /// Records and signs an access token for a client acting as its service account. The token is
     /// recorded before it is signed, so every token that is handed out can be resolved and
     /// revoked.
+    #[instrument(name = "OAuthContext::register_service_account_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn register_service_account_token(
         &self,
         caller: &Caller<T>,
@@ -397,6 +408,7 @@ where
     }
 
     /// Resolves the caller for a verified service account token.
+    #[instrument(name = "OAuthContext::get_caller", skip_all)]
     pub async fn get_caller(
         &self,
         registration_user: &Caller<T>,
@@ -451,6 +463,7 @@ where
         Ok(caller)
     }
 
+    #[instrument(name = "OAuthContext::get_service_account_permissions", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_service_account_permissions(
         &self,
         caller: &Caller<T>,
@@ -465,6 +478,7 @@ where
     }
 
     /// Grants a permission to the client's service account.
+    #[instrument(name = "OAuthContext::add_permission_to_service_account", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_permission_to_service_account(
         &self,
         caller: &Caller<T>,
@@ -480,6 +494,7 @@ where
     }
 
     /// Removes a permission from the client's service account.
+    #[instrument(name = "OAuthContext::remove_permission_from_service_account", skip_all, fields(caller = ?caller.principal))]
     pub async fn remove_permission_from_service_account(
         &self,
         caller: &Caller<T>,
@@ -495,6 +510,7 @@ where
     }
 
     /// Applies a change to the permissions of a client's service account.
+    #[instrument(name = "OAuthContext::modify_service_account", skip_all, fields(caller = ?caller.principal))]
     async fn modify_service_account(
         &self,
         caller: &Caller<T>,
@@ -575,6 +591,7 @@ where
         }
     }
 
+    #[instrument(name = "OAuthContext::add_oauth_secret", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_oauth_secret(
         &self,
         caller: &Caller<T>,
@@ -599,6 +616,7 @@ where
         }
     }
 
+    #[instrument(name = "OAuthContext::delete_oauth_secret", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_oauth_secret(
         &self,
         caller: &Caller<T>,
@@ -621,6 +639,7 @@ where
         }
     }
 
+    #[instrument(name = "OAuthContext::add_oauth_redirect_uri", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_oauth_redirect_uri(
         &self,
         caller: &Caller<T>,
@@ -649,6 +668,7 @@ where
         }
     }
 
+    #[instrument(name = "OAuthContext::delete_oauth_redirect_uri", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_oauth_redirect_uri(
         &self,
         caller: &Caller<T>,

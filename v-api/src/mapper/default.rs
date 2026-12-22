@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::instrument;
 
 use crate::endpoints::login::UserInfo;
 
@@ -53,6 +54,7 @@ impl MapperRule for DefaultMapper {
         &self.grants
     }
 
+    #[instrument(name = "DefaultMapper::matches", skip_all)]
     async fn matches(&self, _user: &UserInfo) -> bool {
         true
     }

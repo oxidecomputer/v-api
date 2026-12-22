@@ -8,6 +8,7 @@ use hyper::body::Bytes;
 use reqwest::Request;
 use serde::Deserialize;
 use std::{fmt, sync::Arc};
+use tracing::instrument;
 use url::Url;
 
 use crate::{
@@ -139,6 +140,7 @@ struct GitHubIdentityResolver {
 
 #[async_trait]
 impl IdentityResolver for GitHubIdentityResolver {
+    #[instrument(name = "GitHubIdentityResolver::resolve", skip_all, fields(otel.kind = "client"), err(Debug))]
     async fn resolve(&self, handle: &str) -> Result<ResolvedIdentity, IdentityResolverError> {
         let other = |err: reqwest::Error| IdentityResolverError::Other(Box::new(err));
 

@@ -11,6 +11,7 @@ use steno::{
     SagaResult, SagaType, SecClient, SecStore,
 };
 use thiserror::Error;
+use tracing::instrument;
 use v_model::{
     permissions::Caller,
     saga::{
@@ -99,6 +100,7 @@ where
     }
 
     /// Get a saga by ID.
+    #[instrument(name = "SagaContext::get_saga", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_saga(
         &self,
         caller: &Caller<T>,
@@ -113,6 +115,7 @@ where
     }
 
     /// List sagas
+    #[instrument(name = "SagaContext::list_sagas", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_sagas(
         &self,
         caller: &Caller<T>,
@@ -131,6 +134,7 @@ where
         }
     }
 
+    #[instrument(name = "SagaContext::start_saga", skip_all, fields(caller = ?caller.principal))]
     pub async fn start_saga(
         &self,
         caller: &Caller<T>,
@@ -188,6 +192,7 @@ where
 
     /// Attempt to claim a saga for processing by this node. This does not distinguish between
     /// a saga that is already claimed by another node and a saga that does not exist.
+    #[instrument(name = "SagaContext::try_claim_saga", skip_all, fields(caller = ?caller.principal))]
     pub async fn try_claim_saga(
         &self,
         caller: &Caller<T>,
@@ -205,6 +210,7 @@ where
     }
 
     /// Release this node's claim on a saga.
+    #[instrument(name = "SagaContext::release_saga", skip_all, fields(caller = ?caller.principal))]
     pub async fn release_saga(
         &self,
         caller: &Caller<T>,
@@ -222,6 +228,7 @@ where
     }
 
     /// Delete a completed saga and its events.
+    #[instrument(name = "SagaContext::delete_saga", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_saga(
         &self,
         caller: &Caller<T>,
@@ -239,6 +246,7 @@ where
     }
 
     /// List all events for a saga as deserialized SagaNodeEvent
+    #[instrument(name = "SagaContext::list_events", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_events(
         &self,
         caller: &Caller<T>,
@@ -261,6 +269,7 @@ where
     }
 
     /// List all events for a saga as raw SagaEventModel (for API responses)
+    #[instrument(name = "SagaContext::list_event_models", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_event_models(
         &self,
         caller: &Caller<T>,
@@ -297,6 +306,7 @@ impl<T> std::fmt::Debug for SecStoreAdapter<T> {
 
 #[async_trait]
 impl<T> SecStore for SecStoreAdapter<T> {
+    #[instrument(name = "SecStoreAdapter::saga_create", skip_all)]
     async fn saga_create(&self, create_params: SagaCreateParams) -> Result<(), anyhow::Error> {
         let saga_id: TypedUuid<SagaId> =
             TypedUuid::from_untyped_uuid(create_params.id.into_untyped_uuid());
@@ -329,6 +339,7 @@ impl<T> SecStore for SecStoreAdapter<T> {
         Ok(())
     }
 
+    #[instrument(name = "SecStoreAdapter::record_event", skip_all)]
     async fn record_event(&self, event: SagaNodeEvent) {
         let saga_id = event.saga_id;
 
@@ -366,6 +377,7 @@ impl<T> SecStore for SecStoreAdapter<T> {
         }
     }
 
+    #[instrument(name = "SecStoreAdapter::saga_update", skip_all)]
     async fn saga_update(&self, id: steno::SagaId, update: SagaCachedState) {
         let saga_id: TypedUuid<SagaId> = TypedUuid::from_untyped_uuid(id.into_untyped_uuid());
         if let Err(err) = SagaStore::update_state(&*self.storage, saga_id, update.into()).await {

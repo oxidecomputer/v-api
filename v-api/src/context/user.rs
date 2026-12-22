@@ -84,6 +84,7 @@ where
     F: Fn(&ApiUser<T>, &mut ArcMap) -> Result<(), ExtensionError> + Send + Sync + 'static,
     T: VAppPermission,
 {
+    #[instrument(name = "CallerExtension::inject", skip_all)]
     async fn inject(
         &self,
         user: &ApiUser<T>,
@@ -133,7 +134,7 @@ where
         self.caller_extension_handlers.push(handler);
     }
 
-    #[instrument(skip(self, user), fields(user = ?user.id))]
+    #[instrument(name = "UserContext::get_extensions", skip(self, user), fields(user = ?user.id))]
     async fn get_extensions(&self, user: &ApiUser<T>) -> ArcMap {
         let mut extensions = HashMap::new();
         for handler in &self.caller_extension_handlers {
@@ -146,7 +147,7 @@ where
         extensions
     }
 
-    #[instrument(skip(self, registration_user, verifier, token))]
+    #[instrument(name = "UserContext::get_caller", skip_all)]
     pub async fn get_caller<U>(
         &self,
         registration_user: &Caller<T>,
@@ -181,6 +182,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::resolve_caller", skip_all)]
     pub async fn resolve_caller(
         &self,
         info: &ApiUserInfo<T>,
@@ -222,6 +224,7 @@ where
         Ok(caller)
     }
 
+    #[instrument(name = "UserContext::get_base_permissions", skip_all, fields(caller = ?caller.principal))]
     async fn get_base_permissions<U>(
         &self,
         caller: &Caller<T>,
@@ -304,7 +307,7 @@ where
         }
     }
 
-    #[instrument(skip(self), fields(user_id = ?user.id, groups = ?user.groups))]
+    #[instrument(name = "UserContext::get_user_permissions", skip_all, fields(user_id = ?user.id, groups = ?user.groups))]
     async fn get_user_permissions(
         &self,
         user: &ApiUser<T>,
@@ -317,6 +320,7 @@ where
         Ok(permissions)
     }
 
+    #[instrument(name = "UserContext::get_user_group_permissions", skip_all)]
     async fn get_user_group_permissions(
         &self,
         user: &ApiUser<T>,
@@ -359,7 +363,7 @@ where
 
     // API User Operations
 
-    #[instrument(skip(self, caller), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::get_api_user", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_api_user(
         &self,
         caller: &Caller<T>,
@@ -379,6 +383,7 @@ where
     }
 
     /// Reads a user as it is (notably without expanding permissions).
+    #[instrument(name = "UserContext::get_stored_api_user", skip_all, fields(caller = ?caller.principal))]
     async fn get_stored_api_user(
         &self,
         caller: &Caller<T>,
@@ -393,7 +398,7 @@ where
         }
     }
 
-    #[instrument(skip(self, caller, filter, pagination), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::list_api_user", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_api_user(
         &self,
         caller: &Caller<T>,
@@ -407,7 +412,7 @@ where
         Ok(users)
     }
 
-    #[instrument(skip(self, caller), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::create_api_user", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_api_user(
         &self,
         caller: &Caller<T>,
@@ -444,7 +449,7 @@ where
 
     /// Adds permissions directly to a user. The caller must be able to manage the user's
     /// permissions and grant every new permission for any permissions to be added.
-    #[instrument(skip(self, caller, user_id, new_permissions), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::add_permissions_to_user", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_permissions_to_user(
         &self,
         caller: &Caller<T>,
@@ -463,7 +468,7 @@ where
 
     /// Adds a permission directly to a user. The caller must be able to manage the user's
     /// permissions and grant the permission.
-    #[instrument(skip(self, caller, user_id, permission), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::add_permission_to_user", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_permission_to_user(
         &self,
         caller: &Caller<T>,
@@ -482,7 +487,7 @@ where
 
     /// Removes a permission held directly by a user. This does not affect permissions
     /// attributed through group memberships.
-    #[instrument(skip(self, caller, user_id, permission), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::remove_permission_from_user", skip_all, fields(caller = ?caller.principal))]
     pub async fn remove_permission_from_user(
         &self,
         caller: &Caller<T>,
@@ -494,6 +499,7 @@ where
     }
 
     /// Adds a user to a group.
+    #[instrument(name = "UserContext::add_user_to_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn add_user_to_group(
         &self,
         caller: &Caller<T>,
@@ -505,6 +511,7 @@ where
     }
 
     /// Removes a user from a group.
+    #[instrument(name = "UserContext::remove_user_from_group", skip_all, fields(caller = ?caller.principal))]
     pub async fn remove_user_from_group(
         &self,
         caller: &Caller<T>,
@@ -516,6 +523,7 @@ where
     }
 
     /// Applies a change to a user's permissions and groups.
+    #[instrument(name = "UserContext::modify_api_user", skip_all, fields(caller = ?caller.principal))]
     async fn modify_api_user(
         &self,
         caller: &Caller<T>,
@@ -616,7 +624,7 @@ where
         can_manage_membership && can_grant_permissions
     }
 
-    #[instrument(skip(self, caller, token, api_user_id), fields(caller = ?caller.principal))]
+    #[instrument(name = "UserContext::create_api_user_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_api_user_token(
         &self,
         caller: &Caller<T>,
@@ -649,6 +657,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::get_api_user_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_api_user_token(
         &self,
         caller: &Caller<T>,
@@ -663,6 +672,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::get_api_user_tokens", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_api_user_tokens(
         &self,
         caller: &Caller<T>,
@@ -686,6 +696,7 @@ where
         Ok(tokens)
     }
 
+    #[instrument(name = "UserContext::set_api_user_contact_email", skip_all, fields(caller = ?caller.principal))]
     pub async fn set_api_user_contact_email(
         &self,
         caller: &Caller<T>,
@@ -716,6 +727,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::get_api_user_provider", skip_all, fields(caller = ?caller.principal))]
     pub async fn get_api_user_provider(
         &self,
         caller: &Caller<T>,
@@ -738,6 +750,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::list_api_user_provider", skip_all, fields(caller = ?caller.principal))]
     pub async fn list_api_user_provider(
         &self,
         caller: &Caller<T>,
@@ -751,6 +764,7 @@ where
         Ok(providers)
     }
 
+    #[instrument(name = "UserContext::update_api_user_provider", skip_all, fields(caller = ?caller.principal))]
     pub async fn update_api_user_provider(
         &self,
         caller: &Caller<T>,
@@ -763,6 +777,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::delete_api_user_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn delete_api_user_token(
         &self,
         caller: &Caller<T>,
@@ -775,6 +790,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::create_access_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn create_access_token(
         &self,
         caller: &Caller<T>,
@@ -787,6 +803,7 @@ where
         }
     }
 
+    #[instrument(name = "UserContext::register_access_token", skip_all, fields(caller = ?caller.principal))]
     pub async fn register_access_token(
         &self,
         caller: &Caller<T>,

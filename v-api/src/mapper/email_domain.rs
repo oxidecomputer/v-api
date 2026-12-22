@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::instrument;
 
 use crate::{email::email_domain, endpoints::login::UserInfo};
 
@@ -58,6 +59,7 @@ impl MapperRule for EmailDomainMapper {
         &self.grants
     }
 
+    #[instrument(name = "EmailDomainMapper::matches", skip_all)]
     async fn matches(&self, user: &UserInfo) -> bool {
         user.verified_emails.iter().any(|email| {
             email_domain(email).is_some_and(|domain| domain.eq_ignore_ascii_case(&self.domain))
