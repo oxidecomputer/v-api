@@ -4,17 +4,23 @@
 
 #![cfg(feature = "otel")]
 
-use opentelemetry::{Key, KeyValue, Value, trace::TracerProvider};
+use http::HeaderMap;
+use opentelemetry::{
+    Key, KeyValue, Value,
+    propagation::{Extractor, TextMapPropagator},
+    trace::TracerProvider,
+};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{ExporterBuildError, WithExportConfig};
 use opentelemetry_sdk::{
     Resource,
     logs::{SdkLogger, SdkLoggerProvider},
+    propagation::TraceContextPropagator,
     trace::{SdkTracerProvider, Tracer},
 };
 use thiserror::Error;
-use tracing::Subscriber;
-use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing::{Span, Subscriber};
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt, SetParentError};
 use tracing_subscriber::registry::LookupSpan;
 
 /// The semantic convention key for a service's version.
@@ -113,4 +119,21 @@ impl VApiOpenTelemetryLayers {
         let log_layer = OpenTelemetryTracingBridge::new(&logger_provider);
         Ok(log_layer)
     }
+}
+
+struct HeaderExtractor<'a>(&'a HeaderMap);
+
+impl Extractor for HeaderExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|value| value.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(|key| key.as_str()).collect()
+    }
+}
+
+/// Attach the span to the W3C trace context carried by the request headers
+pub fn set_remote_parent(span: &Span, headers: &HeaderMap) -> Result<(), SetParentError> {
+    span.set_parent(TraceContextPropagator::new().extract(&HeaderExtractor(headers)))
 }

@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 otel = [
+    "http",
     "opentelemetry",
     "opentelemetry-appender-tracing",
     "opentelemetry-otlp",
@@ -19,6 +20,7 @@ prometheus = [
 slog = ["dep:slog"]
 
 [dependencies]
+http = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }

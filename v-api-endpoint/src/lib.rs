@@ -79,7 +79,9 @@ impl Parse for Handler {
 
 /// Define a dropshot endpoint whose handler runs inside a request span
 ///
-/// This accepts the same arguments as the dropshot endpoint attribute.
+/// This accepts the same arguments as the dropshot endpoint attribute. The request span joins
+/// the trace that the caller sent in a W3C `traceparent` header when the `otel` feature of
+/// v-api is enabled.
 #[proc_macro_attribute]
 pub fn endpoint(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as EndpointArgs);
