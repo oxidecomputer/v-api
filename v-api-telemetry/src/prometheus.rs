@@ -2,12 +2,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 use std::{net::SocketAddr, sync::OnceLock, thread, time::Duration};
 use thiserror::Error;
 
 /// Matches the interval the crate's own exporter uses when it serves the endpoint itself.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The histogram of the time spent in each endpoint handler.
+const REQUEST_DURATION: &str = "http_server_request_duration_seconds";
+
+/// The OpenTelemetry advisory boundaries for `http.server.request.duration`.
+const REQUEST_DURATION_BUCKETS: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
 
 /// Set by [`VApiPrometheus::install_handler`], read by [`render`].
 ///
@@ -78,10 +86,26 @@ impl VApiPrometheus {
             .fold(PrometheusBuilder::new(), |builder, (key, value)| {
                 builder.add_global_label(key, value)
             })
+            .set_buckets_for_metric(
+                Matcher::Full(REQUEST_DURATION.to_string()),
+                &REQUEST_DURATION_BUCKETS,
+            )
+            .expect("The request duration buckets are a non-empty constant")
     }
 }
 
 /// The current exposition, or `None` if [`VApiPrometheus::install_handler`] has not run.
 pub fn render() -> Option<String> {
     HANDLE.get().map(|handle| handle.render())
+}
+
+/// Record how long an endpoint handler took to answer a request
+pub fn record_request_duration(method: &str, route: &'static str, status: u16, duration: Duration) {
+    metrics::histogram!(
+        REQUEST_DURATION,
+        "method" => method.to_string(),
+        "route" => route,
+        "status" => status.to_string(),
+    )
+    .record(duration.as_secs_f64());
 }

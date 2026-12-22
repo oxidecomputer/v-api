@@ -7,7 +7,8 @@ publish.workspace = true
 [features]
 default = ["sagas"]
 local-dev = []
-metrics = ["v-api-telemetry"]
+metrics = ["v-api-telemetry/prometheus"]
+otel = ["v-api-telemetry/otel"]
 sagas = ["slog", "steno", "v-api-permission-derive/sagas", "v-model/sagas"]
 
 [dependencies]
@@ -51,7 +52,7 @@ uuid = { workspace = true, features = ["v4", "v5", "serde"]  }
 v-api-endpoint = { path = "../v-api-endpoint" }
 v-api-param = { path = "../v-api-param" }
 v-api-permission-derive = { path = "../v-api-permission-derive" }
-v-api-telemetry = { path = "../v-api-telemetry", features = ["prometheus"], optional = true }
+v-api-telemetry = { path = "../v-api-telemetry", optional = true }
 v-model = { path = "../v-model" }
 yup-oauth2 = { workspace = true }
 
@@ -59,8 +60,12 @@ yup-oauth2 = { workspace = true }
 async-trait = { workspace = true }
 aws-lc-rs = { workspace = true }
 mockall = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rsa = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 tracing-subscriber = { workspace = true }
+v-api-telemetry = { path = "../v-api-telemetry", features = ["prometheus"] }
 v-model = { path = "../v-model", features = ["mock"] }
 
 [package.metadata.dist]

@@ -2615,6 +2615,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.9.5",
  "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -4823,6 +4824,8 @@ dependencies = [
  "newtype-uuid",
  "oauth2",
  "oauth2-reqwest",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "partial-struct",
  "rand 0.10.4",
  "reqwest",
@@ -4839,6 +4842,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
  "uuid",
@@ -4895,6 +4899,7 @@ name = "v-api-telemetry"
 version = "0.7.1"
 dependencies = [
  "dropshot",
+ "http",
  "metrics",
  "metrics-exporter-prometheus",
  "opentelemetry",
