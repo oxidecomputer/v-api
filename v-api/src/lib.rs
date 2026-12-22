@@ -12,6 +12,7 @@ pub mod mapper;
 pub mod messenger;
 pub mod permissions;
 mod secrets;
+pub mod trace;
 mod util;
 
 pub use context::{
@@ -22,6 +23,7 @@ pub use context::{
     VContextWithCaller, auth::SecretContext,
 };
 pub use util::response;
+pub use v_api_endpoint::endpoint;
 
 // Re-export ArcMap
 pub use v_model::ArcMap;

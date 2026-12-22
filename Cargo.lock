@@ -4842,11 +4842,21 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "v-api-endpoint",
  "v-api-param",
  "v-api-permission-derive",
  "v-api-telemetry",
  "v-model",
  "yup-oauth2",
+]
+
+[[package]]
+name = "v-api-endpoint"
+version = "0.7.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

@@ -8,11 +8,12 @@ mod macros {
     macro_rules! v_system_endpoints {
         ($context_type:ident, $permission_type:ident) => {
             use dropshot::{
-                endpoint, HttpError, HttpResponseCreated, HttpResponseHeaders, HttpResponseOk,
+                HttpError, HttpResponseCreated, HttpResponseHeaders, HttpResponseOk,
                 HttpResponseTemporaryRedirect, HttpResponseUpdatedNoContent, Path, Query,
                 RequestContext, TypedBody, Body,
             };
             use http::Response;
+            use v_api::endpoint;
             use v_api::authn::client_key::SubmittedJwk;
             use v_model::{Mapper, ApiUserContactEmail, OAuthClient, OAuthClientKey, OAuthClientRedirectUri, OAuthClientSecret, AccessGroup, ApiUser, MagicLink, MagicLinkRedirectUri, MagicLinkSecret};
 

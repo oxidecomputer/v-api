@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "v-api",
+  "v-api-endpoint",
   "v-api-param",
   "v-api-permission-derive",
   "v-api-telemetry",
