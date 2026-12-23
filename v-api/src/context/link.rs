@@ -12,6 +12,7 @@ use v_model::{
     storage::{LinkRequestStore, StoreError},
 };
 
+use super::user::CallerCredential;
 use crate::{
     VApiStorage,
     authn::{
@@ -57,7 +58,13 @@ where
         source_user: &TypedUuid<UserId>,
         target: &TypedUuid<UserId>,
     ) -> ResourceResult<SignedKey, StoreError> {
-        if caller.can(&VPermission::CreateUserApiProviderLinkToken.into()) {
+        // Starting a link hands the login identity of the source user to
+        // another user. Only the source user may start it, and only through a
+        // credential that the source user issued.
+        if caller.is(source_user)
+            && caller.holds_owner_issued_credential()
+            && caller.can(&VPermission::CreateUserApiProviderLinkToken.into())
+        {
             let link_id = TypedUuid::new_v4();
             let secret = RawKey::generate::<NONCE_SECRET_LEN>(link_id.as_untyped_uuid());
             let signed = secret.sign(signer).await.unwrap();

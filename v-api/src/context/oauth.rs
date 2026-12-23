@@ -21,6 +21,7 @@ use v_model::{
     },
 };
 
+use super::user::CredentialIssuer;
 use crate::{
     VApiStorage,
     authn::{
@@ -451,11 +452,14 @@ where
                 .intersect(&held)
         };
 
-        let caller = Caller {
-            principal: Principal::ServiceAccount(token.oauth_client_id),
+        let principal = Principal::ServiceAccount(token.oauth_client_id);
+        let mut caller = Caller {
+            principal,
             permissions: permissions.into_iter().collect(),
             extensions,
         };
+
+        caller.insert(CredentialIssuer(principal));
 
         tracing::info!(?caller.principal, "Resolved service account caller");
         tracing::debug!(?caller.permissions, "Caller permissions");

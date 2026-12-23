@@ -37,7 +37,7 @@ use crate::{
         OAuthClientModel, OAuthClientRedirectUriModel, OAuthClientSecretModel, ServiceAccountModel,
         ServiceAccountTokenModel,
     },
-    permissions::Permission,
+    permissions::{Permission, Principal},
     schema::{
         access_groups, api_key, api_user, api_user_access_token, api_user_contact_email,
         api_user_provider, link_request, login_attempt, magic_link_attempt, magic_link_client,
@@ -45,7 +45,7 @@ use crate::{
         oauth_client, oauth_client_assertion, oauth_client_key, oauth_client_redirect_uri,
         oauth_client_secret, service_account, service_account_token,
     },
-    schema_ext::{LoginAttemptState, MagicLinkAttemptState},
+    schema_ext::{LoginAttemptState, MagicLinkAttemptState, PrincipalKind},
     storage::{LinkRequestFilter, LinkRequestStore, StoreError},
 };
 
@@ -367,6 +367,14 @@ where
                 api_key::key_signature.eq(key.key_signature.clone()),
                 api_key::expires_at.eq(key.expires_at),
                 api_key::permissions.eq(key.permission_boundary),
+                api_key::issuer_id.eq(key.issuer.map(|issuer| match issuer {
+                    Principal::User(id) => id.into_untyped_uuid(),
+                    Principal::ServiceAccount(id) => id.into_untyped_uuid(),
+                })),
+                api_key::issuer_kind.eq(key.issuer.map(|issuer| match issuer {
+                    Principal::User(_) => PrincipalKind::User,
+                    Principal::ServiceAccount(_) => PrincipalKind::ServiceAccount,
+                })),
             ))
             .get_result_async(&*self.pool.get().await?)
             .await?;

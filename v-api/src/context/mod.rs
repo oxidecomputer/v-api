@@ -15,7 +15,7 @@ use slog::Logger;
 use std::{collections::BTreeSet, fmt::Debug, future::Future, path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tracing::instrument;
-use user::{RegisteredAccessToken, UnboundedCredential, UserContextError};
+use user::{CallerCredential, RegisteredAccessToken, UserContextError};
 use uuid::Uuid;
 #[cfg(feature = "sagas")]
 use v_model::saga::{
@@ -84,7 +84,7 @@ pub mod saga;
 #[cfg(feature = "sagas")]
 pub use saga::SagaContext;
 pub mod user;
-pub use user::{BasePermissions, CallerExtension, ExtensionError, UserContext};
+pub use user::{ApiKeyRequest, BasePermissions, CallerExtension, ExtensionError, UserContext};
 
 #[cfg(feature = "sagas")]
 pub trait VApiStorage<P: Send + Sync>:
@@ -797,10 +797,10 @@ where
             )
             .await?;
 
-        // Completing a link lets the source login identity sign in as the target user with full
-        // access. Only the target user may complete it.
+        // Completing a link lets the source login identity sign in as the target
+        // user with full access. Only the target user may complete it.
         if caller.is(&link_request.target_user_id)
-            && caller.get::<UnboundedCredential>().is_some()
+            && caller.holds_owner_issued_credential()
             && caller.can(&VPermission::ManageApiUser(link_request.source_user_id).into())
         {
             provider.user_id = link_request.target_user_id;
@@ -1316,17 +1316,23 @@ mod tests {
     use chrono::{TimeDelta, Utc};
     use mockall::predicate::eq;
     use newtype_uuid::{GenericUuid, TypedUuid};
-    use std::{collections::BTreeSet, ops::Add, sync::Arc};
+    use secrecy::ExposeSecret;
+    use std::{
+        collections::BTreeSet,
+        ops::Add,
+        sync::{Arc, Mutex},
+    };
     use uuid::Uuid;
     use v_model::{
-        AccessGroup, AccessGroupId, AccessGroupSource, AccessToken, AccessTokenId, ApiUser,
+        AccessGroup, AccessGroupId, AccessGroupSource, AccessToken, AccessTokenId, ApiKey, ApiUser,
         ApiUserInfo, ApiUserProvider, LinkRequest, OAuthClient, OAuthClientId, ServiceAccount,
         ServiceAccountToken, ServiceAccountTokenId, UserId,
         permissions::{Caller, Permissions, Principal},
         storage::{
             AccessGroupFilter, ListPagination, MockAccessGroupStore, MockAccessTokenStore,
-            MockApiUserProviderStore, MockApiUserStore, MockLinkRequestStore, MockOAuthClientStore,
-            MockServiceAccountStore, MockServiceAccountTokenStore, StoreError,
+            MockApiKeyStore, MockApiUserProviderStore, MockApiUserStore, MockLinkRequestStore,
+            MockOAuthClientStore, MockServiceAccountStore, MockServiceAccountTokenStore,
+            StoreError,
         },
     };
 
@@ -1335,10 +1341,11 @@ mod tests {
         authn::{
             AuthToken, UserToken,
             jwt::{Jwt, ServiceAccountClaims, TokenClaims, UserClaims},
+            key::{KEY_SECRET_LEN, RawKey},
         },
         context::{
             ServiceAccountCallerError,
-            user::{UnboundedCredential, UserContextError},
+            user::{CallerCredential, CredentialIssuer, UnboundedCredential, UserContextError},
         },
         permissions::VPermission,
         util::tests::{MockKey, mock_key},
@@ -1488,6 +1495,9 @@ mod tests {
 
         // Ensure the verified token has no permissions
         assert_eq!(Permissions::<VPermission>::new(), permissions.permissions);
+
+        // A session is issued by its own user
+        assert!(permissions.holds_owner_issued_credential());
 
         // Construct a new token for test for the user with scopes
         let token_with_read_user_info = create_token(
@@ -1699,7 +1709,11 @@ mod tests {
         assert_eq!(Principal::ServiceAccount(client_id), caller.principal);
         assert_eq!(None, caller.user_id());
         assert_eq!(held, caller.permissions);
-        assert!(caller.extensions.is_empty());
+
+        // The only extension of a service account is the issuer of its token, which is the
+        // service account itself.
+        assert_eq!(1, caller.extensions.len());
+        assert!(caller.holds_owner_issued_credential());
     }
 
     /// The scope of a token narrows what the service account holds and never adds to it
@@ -2282,15 +2296,15 @@ mod tests {
         }
     }
 
-    /// The target user may complete a link through a credential that has no
-    /// boundary.
+    /// The target user may complete a link through a bounded credential that
+    /// the target user issued.
     #[tokio::test]
-    async fn link_from_unbounded_credential_is_allowed() {
+    async fn link_from_owner_credential_is_allowed() {
         let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
         let (ctx, link_request) = link_context(source_id, target_id).await;
 
         let mut caller = link_caller(target_id, source_id);
-        caller.insert(UnboundedCredential);
+        caller.insert(CredentialIssuer(Principal::User(target_id)));
 
         let provider = ctx
             .complete_link_request(&caller, link_request)
@@ -2300,11 +2314,30 @@ mod tests {
         assert_eq!(provider.user_id, target_id);
     }
 
-    /// A bounded credential for the target user must not complete a link, even
-    /// when it may manage the source user. The linked identity would sign in
-    /// as the target user with full access.
+    /// A credential of the target user that another user issued must not
+    /// complete a link, even when it may manage the source user. The linked
+    /// identity would sign in as the target user with full access.
     #[tokio::test]
-    async fn link_from_bounded_credential_is_rejected() {
+    async fn link_from_credential_issued_by_another_user_is_rejected() {
+        let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
+        let (ctx, link_request) = link_context(source_id, target_id).await;
+
+        let mut caller = link_caller(target_id, source_id);
+        caller.insert(CredentialIssuer(Principal::User(TypedUuid::new_v4())));
+
+        let result = ctx.complete_link_request(&caller, link_request).await;
+
+        assert!(
+            result.is_err(),
+            "a delegated credential completed a link; provider = {:?}",
+            result,
+        );
+    }
+
+    /// A credential of the target user with no recorded issuer must not
+    /// complete a link.
+    #[tokio::test]
+    async fn link_from_credential_without_issuer_is_rejected() {
         let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
         let (ctx, link_request) = link_context(source_id, target_id).await;
 
@@ -2314,20 +2347,20 @@ mod tests {
 
         assert!(
             result.is_err(),
-            "a bounded credential completed a link; provider = {:?}",
+            "a credential without an issuer completed a link; provider = {:?}",
             result,
         );
     }
 
-    /// Only the target user may complete a link, even through a credential
-    /// that has no boundary.
+    /// Only the target user may complete a link, even when the caller holds
+    /// an owner credential for their own account.
     #[tokio::test]
     async fn link_for_another_user_is_rejected() {
         let (source_id, target_id) = (TypedUuid::new_v4(), TypedUuid::new_v4());
         let (ctx, link_request) = link_context(source_id, target_id).await;
 
         let mut caller = link_caller(TypedUuid::new_v4(), source_id);
-        caller.insert(UnboundedCredential);
+        caller.insert(CredentialIssuer(caller.principal));
 
         let result = ctx.complete_link_request(&caller, link_request).await;
 
@@ -2336,6 +2369,214 @@ mod tests {
             "a link was completed by a user other than the target; provider = {:?}",
             result,
         );
+    }
+
+    /// Authenticate with an API key that has no boundary. The issuer of the key
+    /// is chosen from the id of the key's user.
+    async fn api_key_caller(
+        issuer_of: impl FnOnce(TypedUuid<UserId>) -> Option<Principal>,
+    ) -> Caller<VPermission> {
+        let user_id = TypedUuid::new_v4();
+        let issuer = issuer_of(user_id);
+        let user = ApiUserInfo {
+            user: ApiUser {
+                id: user_id,
+                permissions: vec![VPermission::GetApiUser(user_id)].into(),
+                groups: BTreeSet::new(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                deleted_at: None,
+                generation: 0,
+            },
+            email: None,
+            providers: vec![],
+        };
+        let mut user_store = MockApiUserStore::new();
+        user_store
+            .expect_get()
+            .returning(move |_, _| Ok(Some(user.clone())));
+
+        // The signer of the context is only known once the context exists, so the
+        // signature of the stored key is filled in afterwards.
+        let key_id = TypedUuid::new_v4();
+        let signature = Arc::new(Mutex::new(String::new()));
+        let stored_signature = signature.clone();
+        let mut key_store = MockApiKeyStore::new();
+        key_store.expect_list().returning(move |_, _| {
+            Ok(vec![ApiKey {
+                id: key_id,
+                user_id,
+                key_signature: stored_signature.lock().unwrap().clone(),
+                permission_boundary: None,
+                expires_at: Utc::now() + TimeDelta::try_days(1).unwrap(),
+                issuer,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                deleted_at: None,
+            }])
+        });
+
+        let mut group_store = MockAccessGroupStore::new();
+        group_store.expect_list().returning(|_, _| Ok(vec![]));
+
+        let mut storage = MockStorage::new();
+        storage.access_group_store = Some(Arc::new(group_store));
+        storage.api_user_store = Some(Arc::new(user_store));
+        storage.api_user_token_store = Some(Arc::new(key_store));
+        let ctx = mock_context(Arc::new(storage)).await;
+
+        let signed = RawKey::generate::<KEY_SECRET_LEN>(key_id.as_untyped_uuid())
+            .sign(ctx.signer())
+            .await
+            .unwrap();
+        *signature.lock().unwrap() = signed.signature().to_string();
+        let key = RawKey::decode::<KEY_SECRET_LEN>(signed.key().expose_secret()).unwrap();
+
+        ctx.get_caller_from_token(Some(&AuthToken::User(UserToken::ApiKey(key))))
+            .await
+            .unwrap()
+    }
+
+    /// A key that its own user issued resolves to an owner credential. A key
+    /// with no boundary also resolves to an unbounded credential.
+    #[tokio::test]
+    async fn key_issued_by_its_user_is_owner_credential() {
+        let caller = api_key_caller(|user_id| Some(Principal::User(user_id))).await;
+
+        assert!(caller.holds_owner_issued_credential());
+        assert!(caller.get::<UnboundedCredential>().is_some());
+    }
+
+    /// A key that another user issued keeps the permissions of its user but
+    /// does not resolve to an owner credential.
+    #[tokio::test]
+    async fn key_issued_by_another_user_is_not_owner_credential() {
+        let caller = api_key_caller(|_| Some(Principal::User(TypedUuid::new_v4()))).await;
+
+        assert!(!caller.holds_owner_issued_credential());
+        assert!(
+            caller
+                .permissions
+                .can(&VPermission::GetApiUser(caller.user_id().unwrap()))
+        );
+    }
+
+    /// A key with no recorded issuer does not resolve to an owner credential.
+    #[tokio::test]
+    async fn key_without_issuer_is_not_owner_credential() {
+        let caller = api_key_caller(|_| None).await;
+
+        assert!(!caller.holds_owner_issued_credential());
+    }
+
+    /// Build a context that stores every link request it is given.
+    async fn link_token_context() -> VContext<VPermission> {
+        let mut link_store = MockLinkRequestStore::new();
+        link_store.expect_upsert().returning(|request| {
+            Ok(LinkRequest {
+                id: request.id,
+                source_provider_id: request.source_provider_id,
+                source_user_id: request.source_user_id,
+                target_user_id: request.target_user_id,
+                secret_signature: request.secret_signature.clone(),
+                created_at: Utc::now(),
+                expires_at: request.expires_at,
+                completed_at: request.completed_at,
+            })
+        });
+
+        let mut storage = MockStorage::new();
+        storage.link_request_store = Some(Arc::new(link_store));
+
+        mock_context(Arc::new(storage)).await
+    }
+
+    fn link_token_caller(
+        principal: Principal,
+        source_id: TypedUuid<UserId>,
+    ) -> Caller<VPermission> {
+        Caller {
+            principal,
+            permissions: vec![
+                VPermission::CreateUserApiProviderLinkToken,
+                VPermission::GetApiUser(source_id),
+                VPermission::ManageApiUser(source_id),
+            ]
+            .into(),
+            extensions: Default::default(),
+        }
+    }
+
+    /// Start a link from the given caller that moves a provider of the source
+    /// user to a new target user.
+    async fn start_link(caller: &Caller<VPermission>, source_id: TypedUuid<UserId>) -> bool {
+        let ctx = link_token_context().await;
+        ctx.link
+            .create_link_request_token(
+                caller,
+                ctx.signer(),
+                &TypedUuid::new_v4(),
+                &source_id,
+                &TypedUuid::new_v4(),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// The source user may start a link through a bounded credential that the
+    /// source user issued.
+    #[tokio::test]
+    async fn link_token_from_source_owner_credential_is_allowed() {
+        let source_id = TypedUuid::new_v4();
+        let mut caller = link_token_caller(Principal::User(source_id), source_id);
+        caller.insert(CredentialIssuer(Principal::User(source_id)));
+
+        assert!(start_link(&caller, source_id).await);
+    }
+
+    /// An API key of the source user that a user manager minted must not
+    /// start a link, even when its boundary holds the link permission.
+    #[tokio::test]
+    async fn link_token_from_credential_issued_by_another_user_is_rejected() {
+        let source_id = TypedUuid::new_v4();
+        let mut caller = link_token_caller(Principal::User(source_id), source_id);
+        caller.insert(CredentialIssuer(Principal::User(TypedUuid::new_v4())));
+
+        assert!(!start_link(&caller, source_id).await);
+    }
+
+    /// A credential of the source user with no recorded issuer must not start
+    /// a link.
+    #[tokio::test]
+    async fn link_token_from_credential_without_issuer_is_rejected() {
+        let source_id = TypedUuid::new_v4();
+        let caller = link_token_caller(Principal::User(source_id), source_id);
+
+        assert!(!start_link(&caller, source_id).await);
+    }
+
+    /// A user who manages the source user must not start a link for the
+    /// source user, even when the manager holds an owner credential for their
+    /// own account.
+    #[tokio::test]
+    async fn link_token_for_another_user_is_rejected() {
+        let source_id = TypedUuid::new_v4();
+        let mut caller = link_token_caller(Principal::User(TypedUuid::new_v4()), source_id);
+        caller.insert(CredentialIssuer(caller.principal));
+
+        assert!(!start_link(&caller, source_id).await);
+    }
+
+    /// A service account must not start a link because login providers
+    /// belong to users.
+    #[tokio::test]
+    async fn link_token_from_service_account_is_rejected() {
+        let source_id = TypedUuid::new_v4();
+        let mut caller =
+            link_token_caller(Principal::ServiceAccount(TypedUuid::new_v4()), source_id);
+        caller.insert(CredentialIssuer(caller.principal));
+
+        assert!(!start_link(&caller, source_id).await);
     }
 }
 

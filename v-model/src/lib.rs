@@ -13,7 +13,8 @@ use db::{
 use jwk::PublicJwk;
 use newtype_uuid::{GenericUuid, TypedUuid, TypedUuidKind, TypedUuidTag};
 use partial_struct::partial;
-use schema_ext::MagicLinkAttemptState;
+use permissions::Principal;
+use schema_ext::{MagicLinkAttemptState, PrincipalKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,6 +199,9 @@ pub struct ApiKey<T> {
     pub key_signature: String,
     pub permission_boundary: Option<Permissions<T>>,
     pub expires_at: DateTime<Utc>,
+    /// The principal that issued the key. Keys created before issuers were recorded have no
+    /// issuer.
+    pub issuer: Option<Principal>,
     #[partial(NewApiKey(skip))]
     pub created_at: DateTime<Utc>,
     #[partial(NewApiKey(skip))]
@@ -214,6 +218,18 @@ impl<T> From<ApiKeyModel<T>> for ApiKey<T> {
             key_signature: value.key_signature,
             permission_boundary: value.permission_boundary,
             expires_at: value.expires_at,
+            issuer: match (value.issuer_id, value.issuer_kind) {
+                (Some(id), Some(PrincipalKind::User)) => {
+                    Some(Principal::User(TypedUuid::from_untyped_uuid(id)))
+                }
+                (Some(id), Some(PrincipalKind::ServiceAccount)) => {
+                    Some(Principal::ServiceAccount(TypedUuid::from_untyped_uuid(id)))
+                }
+                // The database requires both columns to be set together. A partial issuer is
+                // treated as unknown.
+                (None, None | Some(PrincipalKind::User | PrincipalKind::ServiceAccount))
+                | (Some(_), None) => None,
+            },
             created_at: value.created_at,
             updated_at: value.updated_at,
             deleted_at: value.deleted_at,

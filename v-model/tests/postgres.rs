@@ -21,6 +21,7 @@ use v_model::{
     NewServiceAccountToken, OAuthClientId, UserId,
     jwk::PublicJwk,
     migrations::run_migrations_quiet,
+    permissions::Principal,
     schema_ext::{LoginAttemptState, MagicLinkAttemptState},
     storage::{
         AccessGroupStore, ApiKeyFilter, ApiKeyStore, ApiUserFilter, ApiUserStore, ListPagination,
@@ -200,10 +201,13 @@ async fn test_api_user() {
             key_signature: format!("key-{}", Uuid::new_v4()),
             permission_boundary: Some(vec![TestPermission::GetApiKey(api_user_id)].into()),
             expires_at: Utc::now() + TimeDelta::try_seconds(5 * 60).unwrap(),
+            issuer: Some(Principal::User(api_user.user.id)),
         },
     )
     .await
     .unwrap();
+
+    assert_eq!(token.issuer, Some(Principal::User(api_user.user.id)));
 
     // 4. Create an API token with excess permissions for the user
     let excess_token = ApiKeyStore::upsert(
@@ -220,11 +224,16 @@ async fn test_api_user() {
                 .into(),
             ),
             expires_at: Utc::now() + TimeDelta::try_seconds(5 * 60).unwrap(),
+            issuer: Some(Principal::ServiceAccount(TypedUuid::new_v4())),
         },
     )
     .await
     .unwrap();
 
+    assert!(matches!(
+        excess_token.issuer,
+        Some(Principal::ServiceAccount(_))
+    ));
     assert!(
         excess_token
             .permission_boundary
@@ -248,12 +257,14 @@ async fn test_api_user() {
                 .into(),
             ),
             expires_at: Utc::now() - TimeDelta::try_seconds(5 * 60).unwrap(),
+            issuer: None,
         },
     )
     .await
     .unwrap();
 
     assert!(expired_token.expires_at < Utc::now());
+    assert_eq!(expired_token.issuer, None);
 
     // 6. List the active API tokens for the user
     let tokens = ApiKeyStore::list(
