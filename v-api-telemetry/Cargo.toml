@@ -17,7 +17,7 @@ prometheus = [
     "metrics",
     "metrics-exporter-prometheus"
 ]
-slog = ["dep:slog"]
+slog = ["dep:slog", "dep:url"]
 
 [dependencies]
 http = { workspace = true, optional = true }
@@ -32,6 +32,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 dropshot = { workspace = true }
