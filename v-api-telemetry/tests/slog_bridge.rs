@@ -17,15 +17,19 @@ use std::{
     io::{self, Write},
     sync::{Arc, Mutex},
 };
+use v_api_telemetry::slog::{QueryRedaction, TracingDrain};
 
 /// The output of the tracing subscriber.
 #[derive(Clone, Default)]
 struct Output(Arc<Mutex<Vec<u8>>>);
 
 impl Output {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("The tracing output is not UTF-8")
+    }
+
     fn completions(&self) -> Vec<String> {
-        String::from_utf8(self.0.lock().unwrap().clone())
-            .expect("The tracing output is not UTF-8")
+        self.text()
             .lines()
             .filter(|line| line.contains("request completed"))
             .map(str::to_string)
@@ -60,6 +64,9 @@ async fn greet(
     Ok(HttpResponseOk(()))
 }
 
+/// A value sent in the query of every request that must never appear in the logs.
+const SECRET: &str = "query-secret-marker";
+
 #[tokio::test]
 async fn test_every_request_reports_completion() {
     let output = Output::default();
@@ -72,7 +79,10 @@ async fn test_every_request_reports_completion() {
     let mut api = ApiDescription::new();
     api.register(greet)
         .expect("Failed to register the greet endpoint");
-    let server = ServerBuilder::new(api, (), v_api_telemetry::slog::logger())
+    let logger = TracingDrain::default()
+        .with_redaction(QueryRedaction::new(["name"]))
+        .logger();
+    let server = ServerBuilder::new(api, (), logger)
         .config(ConfigDropshot {
             bind_address: "127.0.0.1:0".parse().unwrap(),
             ..Default::default()
@@ -83,7 +93,7 @@ async fn test_every_request_reports_completion() {
     let client = reqwest::Client::new();
 
     let success = client
-        .post(format!("{base}/greet"))
+        .post(format!("{base}/greet?code={SECRET}&page=2"))
         .json(&serde_json::json!({ "name": "v-api" }))
         .send()
         .await
@@ -97,7 +107,7 @@ async fn test_every_request_reports_completion() {
     assert_eq!(success.status().as_u16(), 200);
 
     let rejected = client
-        .post(format!("{base}/greet"))
+        .post(format!("{base}/greet?code={SECRET}&page=2"))
         .header("content-type", "application/json")
         .body("{")
         .send()
@@ -106,7 +116,9 @@ async fn test_every_request_reports_completion() {
     assert_eq!(rejected.status().as_u16(), 400);
 
     let missing = client
-        .get(format!("{base}/missing"))
+        .get(format!(
+            "{base}/missing?c%6Fde={SECRET}&name={SECRET}&page=2"
+        ))
         .send()
         .await
         .expect("Failed to request a missing route");
@@ -121,7 +133,10 @@ async fn test_every_request_reports_completion() {
     assert!(completions[0].contains("latency_us="));
     assert!(completions[1].contains("http.response.status_code=400"));
     assert!(completions[1].contains("error_message_internal="));
-    assert!(completions[1].contains("uri=\"/greet\""));
+    assert!(completions[0].contains("uri=\"/greet?code=redacted&page=2\""));
+    assert!(completions[1].contains("uri=\"/greet?code=redacted&page=2\""));
+    assert!(completions[2].contains("uri=\"/missing?c%6Fde=redacted&name=redacted&page=2\""));
+    assert!(!output.text().contains(SECRET));
     assert!(completions[2].contains("http.response.status_code=404"));
     assert!(completions[2].contains("http.request.method=\"GET\""));
 }

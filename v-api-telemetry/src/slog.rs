@@ -3,20 +3,128 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use slog::{Drain, KV, Key, Level, Logger, OwnedKVList, Record, Serializer};
-use std::fmt;
+use std::{
+    fmt,
+    panic::{RefUnwindSafe, UnwindSafe},
+};
+use url::form_urlencoded;
 
-/// A slog drain that forwards every record to tracing as an event
-pub struct TracingDrain;
-
-/// Create a slog logger that forwards its records to tracing
-pub fn logger() -> Logger {
-    Logger::root(TracingDrain.ignore_res(), slog::o!())
+/// A pass that rewrites the value of a slog field before the field is forwarded
+/// to tracing
+pub trait Redaction: Send + Sync + RefUnwindSafe + UnwindSafe {
+    /// Rewrite the value of the field with the given key
+    fn redact(&self, key: &str, value: String) -> String;
 }
 
-/// The values of a slog record. The values that dropshot attaches to its request logs are kept
-/// as their own fields so that they arrive in tracing as structured data.
-#[derive(Default)]
-struct RecordFields {
+/// A redaction pass that hides the values of named query parameters in the
+/// request uri
+pub struct QueryRedaction {
+    parameters: Vec<String>,
+}
+
+impl QueryRedaction {
+    /// The query parameters that the OAuth flows use to carry secrets.
+    pub const OAUTH_PARAMETERS: [&str; 7] = [
+        "access_token",
+        "client_secret",
+        "code",
+        "code_verifier",
+        "id_token",
+        "refresh_token",
+        "state",
+    ];
+
+    /// Create a pass that hides the values of the named query parameters
+    pub fn new<I, S>(parameters: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            parameters: parameters.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    fn redact_query(&self, query: &str) -> String {
+        query
+            .split('&')
+            .map(|pair| {
+                let raw_name = pair.split_once('=').map_or(pair, |(name, _)| name);
+
+                // The name is decoded so that an encoded name such as c%6Fde is
+                // still matched.
+                let is_hidden = form_urlencoded::parse(raw_name.as_bytes())
+                    .next()
+                    .is_some_and(|(name, _)| self.parameters.iter().any(|hidden| *hidden == name));
+                if is_hidden {
+                    format!("{raw_name}=redacted")
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+}
+
+impl Default for QueryRedaction {
+    fn default() -> Self {
+        Self::new(Self::OAUTH_PARAMETERS)
+    }
+}
+
+impl Redaction for QueryRedaction {
+    fn redact(&self, key: &str, value: String) -> String {
+        if key == "uri" {
+            match value.split_once('?') {
+                Some((path, query)) => format!("{path}?{}", self.redact_query(query)),
+                None => value,
+            }
+        } else {
+            value
+        }
+    }
+}
+
+/// A slog drain that forwards every record to tracing as an event. Every field
+/// value passes through the registered redaction passes in order before it is
+/// forwarded.
+pub struct TracingDrain {
+    redactions: Vec<Box<dyn Redaction>>,
+}
+
+impl Default for TracingDrain {
+    fn default() -> Self {
+        Self {
+            redactions: vec![Box::new(QueryRedaction::default())],
+        }
+    }
+}
+
+impl TracingDrain {
+    /// Register a redaction pass that runs after the passes already registered
+    pub fn with_redaction(mut self, redaction: impl Redaction + 'static) -> Self {
+        self.redactions.push(Box::new(redaction));
+        self
+    }
+
+    /// Create a slog logger that forwards its records through this drain
+    pub fn logger(self) -> Logger {
+        Logger::root(self.ignore_res(), slog::o!())
+    }
+}
+
+/// Create a slog logger that forwards its records to tracing with the default
+/// redaction
+pub fn logger() -> Logger {
+    TracingDrain::default().logger()
+}
+
+/// The values of a slog record. The values that dropshot attaches to its request
+/// logs are kept as their own fields so that they arrive in tracing as
+/// structured data.
+struct RecordFields<'a> {
+    redactions: &'a [Box<dyn Redaction>],
     request_id: Option<String>,
     method: Option<String>,
     uri: Option<String>,
@@ -28,15 +136,35 @@ struct RecordFields {
     other: Vec<String>,
 }
 
-impl RecordFields {
+impl<'a> RecordFields<'a> {
+    fn new(redactions: &'a [Box<dyn Redaction>]) -> Self {
+        Self {
+            redactions,
+            request_id: None,
+            method: None,
+            uri: None,
+            remote_addr: None,
+            status_code: None,
+            latency_us: None,
+            error_message_internal: None,
+            error_message_external: None,
+            other: Vec::new(),
+        }
+    }
+
     fn other(&self) -> Option<String> {
         (!self.other.is_empty()).then(|| self.other.join(" "))
     }
 }
 
-impl Serializer for RecordFields {
+impl Serializer for RecordFields<'_> {
     fn emit_arguments(&mut self, key: Key, val: &fmt::Arguments<'_>) -> slog::Result {
-        let value = val.to_string();
+        let value = self
+            .redactions
+            .iter()
+            .fold(val.to_string(), |value, redaction| {
+                redaction.redact(key.as_str(), value)
+            });
         match key.as_str() {
             "req_id" => self.request_id = Some(value),
             "method" => self.method = Some(value),
@@ -100,9 +228,10 @@ impl Drain for TracingDrain {
     type Err = slog::Error;
 
     fn log(&self, record: &Record<'_>, values: &OwnedKVList) -> Result<(), slog::Error> {
-        let mut fields = RecordFields::default();
+        let mut fields = RecordFields::new(&self.redactions);
 
-        // The values of the record are read last so that they win over the logger's values.
+        // The values of the record are read last so that they win over the
+        // logger's values.
         values.serialize(record, &mut fields)?;
         record.kv().serialize(record, &mut fields)?;
 
