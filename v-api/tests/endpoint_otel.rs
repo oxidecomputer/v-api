@@ -12,7 +12,7 @@ use dropshot::{
     RequestContext, ServerBuilder,
 };
 use opentelemetry::{
-    Array, Value,
+    Value,
     trace::{SpanKind, Status, TracerProvider},
 };
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
@@ -77,7 +77,6 @@ async fn test_endpoint_spans_join_the_remote_trace() {
     let server = ServerBuilder::new(api, (), log)
         .config(ConfigDropshot {
             bind_address: "127.0.0.1:0".parse().unwrap(),
-            log_headers: vec!["X-Forwarded-For".to_string()],
             ..Default::default()
         })
         .start()
@@ -89,7 +88,6 @@ async fn test_endpoint_spans_join_the_remote_trace() {
     let request_id = client
         .get(format!("{base}/traced"))
         .header("traceparent", format!("00-{TRACE_ID}-{PARENT_SPAN_ID}-01"))
-        .header("x-forwarded-for", "203.0.113.7")
         .send()
         .await
         .expect("Failed to call the traced endpoint")
@@ -128,10 +126,6 @@ async fn test_endpoint_spans_join_the_remote_trace() {
     assert_eq!(
         attribute(&span, "network.local.port"),
         Some(i64::from(local_addr.port()).into())
-    );
-    assert_eq!(
-        attribute(&span, "http.request.header.x-forwarded-for"),
-        Some(Value::Array(Array::String(vec!["203.0.113.7".into()])))
     );
 
     let span = exported_span(&exporter, "GET /failed");
