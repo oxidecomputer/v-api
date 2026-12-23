@@ -6,7 +6,7 @@
 
 use http::HeaderMap;
 use opentelemetry::{
-    Key, KeyValue, Value,
+    Array, Key, KeyValue, StringValue, Value,
     propagation::{Extractor, TextMapPropagator},
     trace::TracerProvider,
 };
@@ -136,4 +136,23 @@ impl Extractor for HeaderExtractor<'_> {
 /// Attach the span to the W3C trace context carried by the request headers
 pub fn set_remote_parent(span: &Span, headers: &HeaderMap) -> Result<(), SetParentError> {
     span.set_parent(TraceContextPropagator::new().extract(&HeaderExtractor(headers)))
+}
+
+/// Record the values of the named request headers on the span
+pub fn record_request_headers(span: &Span, headers: &HeaderMap, names: &[String]) {
+    for name in names {
+        let values = headers
+            .get_all(name.as_str())
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| StringValue::from(value.to_string()))
+            .collect::<Vec<_>>();
+
+        if !values.is_empty() {
+            span.set_attribute(
+                format!("http.request.header.{}", name.to_lowercase()),
+                Value::Array(Array::String(values)),
+            );
+        }
+    }
 }

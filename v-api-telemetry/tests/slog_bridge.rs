@@ -75,15 +75,18 @@ async fn test_every_request_reports_completion() {
     let server = ServerBuilder::new(api, (), v_api_telemetry::slog::logger())
         .config(ConfigDropshot {
             bind_address: "127.0.0.1:0".parse().unwrap(),
+            log_headers: vec!["X-Forwarded-For".to_string()],
             ..Default::default()
         })
         .start()
         .expect("Failed to start the server");
-    let base = format!("http://{}", server.local_addr());
+    let local_addr = server.local_addr();
+    let base = format!("http://{local_addr}");
     let client = reqwest::Client::new();
 
     let success = client
         .post(format!("{base}/greet"))
+        .header("x-forwarded-for", "203.0.113.7")
         .json(&serde_json::json!({ "name": "v-api" }))
         .send()
         .await
@@ -119,6 +122,9 @@ async fn test_every_request_reports_completion() {
     assert!(completions[0].contains(&format!("request_id=\"{request_id}\"")));
     assert!(completions[0].contains("http.response.status_code=200"));
     assert!(completions[0].contains("latency_us="));
+    assert!(completions[0].contains("remote_addr=\"127.0.0.1:"));
+    assert!(completions[0].contains(&format!("local_addr=\"{local_addr}\"")));
+    assert!(completions[0].contains("hdr_x_forwarded_for=203.0.113.7"));
     assert!(completions[1].contains("http.response.status_code=400"));
     assert!(completions[1].contains("error_message_internal="));
     assert!(completions[1].contains("uri=\"/greet\""));

@@ -36,6 +36,8 @@ impl RequestTrace {
         C: ServerContext,
     {
         let method = rqctx.request.method();
+        let client = rqctx.request.remote_addr();
+        let local = rqctx.server.local_addr;
         let span = tracing::info_span!(
             "request",
             otel.name = %format_args!("{method} {route}"),
@@ -45,8 +47,19 @@ impl RequestTrace {
             http.route = route,
             http.response.status_code = Empty,
             url.path = rqctx.request.uri().path(),
+            client.address = %client.ip(),
+            client.port = i64::from(client.port()),
+            network.local.address = %local.ip(),
+            network.local.port = i64::from(local.port()),
             request_id = %rqctx.request_id,
             operation_id = %rqctx.endpoint.operation_id,
+        );
+
+        #[cfg(feature = "otel")]
+        v_api_telemetry::opentelemetry::record_request_headers(
+            &span,
+            rqctx.request.headers(),
+            &rqctx.server.config.log_headers,
         );
 
         #[cfg(feature = "otel")]
