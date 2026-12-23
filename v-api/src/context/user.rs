@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use newtype_uuid::{GenericUuid, TypedUuid};
 use std::{collections::HashMap, error::Error, sync::Arc};
 use thiserror::Error;
@@ -34,14 +34,49 @@ use crate::{
     },
 };
 
-/// A marker that is attached to a caller whose credential has no permission boundary. Only
-/// [`UserContext::resolve_caller`] attaches this marker.
+/// A marker that is attached to a caller whose credential has no permission
+/// boundary. Only [`UserContext::resolve_caller`] attaches this marker.
 pub(crate) struct UnboundedCredential;
+
+/// The principal that issued the credential of a caller. A caller whose
+/// credential has no recorded issuer does not carry this extension.
+pub(crate) struct CredentialIssuer(pub(crate) Principal);
+
+/// Checks on the credential that a caller acts through
+pub(crate) trait CallerCredential {
+    /// Check whether the caller acts through a credential that the caller's
+    /// own principal issued
+    fn holds_owner_issued_credential(&self) -> bool;
+}
+
+impl<T: Permission> CallerCredential for Caller<T> {
+    fn holds_owner_issued_credential(&self) -> bool {
+        self.get::<CredentialIssuer>()
+            .is_some_and(|issuer| issuer.0 == self.principal)
+    }
+}
+
+/// A request to create an API key for a user.
+#[derive(Debug, Clone)]
+pub struct ApiKeyRequest<T> {
+    pub id: TypedUuid<ApiKeyId>,
+    pub user_id: TypedUuid<UserId>,
+    pub key_signature: String,
+    pub permission_boundary: Option<Permissions<T>>,
+    pub expires_at: DateTime<Utc>,
+}
 
 #[derive(Debug)]
 pub enum BasePermissions<T: Permission> {
     Full,
     Restricted(Permissions<T>),
+}
+
+/// A verified credential of a user
+struct Credential<T: Permission> {
+    user_id: TypedUuid<UserId>,
+    permissions: BasePermissions<T>,
+    issuer: Option<Principal>,
 }
 
 #[derive(Debug, Error)]
@@ -157,12 +192,18 @@ where
     where
         U: Verify,
     {
-        let (api_user_id, base_permissions) = self
-            .get_base_permissions(registration_user, verifier, token)
+        let credential = self
+            .get_credential(registration_user, verifier, token)
             .await?;
 
-        match self.get_api_user(registration_user, &api_user_id).await {
-            ResourceResult::Ok(info) => self.resolve_caller(&info, base_permissions).await,
+        match self
+            .get_api_user(registration_user, &credential.user_id)
+            .await
+        {
+            ResourceResult::Ok(info) => {
+                self.resolve_caller(&info, credential.permissions, credential.issuer)
+                    .await
+            }
             Err(ResourceError::Conflict) => {
                 tracing::error!("User lookup resulted in a conflict. This should be impossible!");
                 Err(UserContextError::FailedToAuthenticate)
@@ -187,6 +228,7 @@ where
         &self,
         info: &ApiUserInfo<T>,
         base_permissions: BasePermissions<T>,
+        issuer: Option<Principal>,
     ) -> Result<Caller<T>, UserContextError> {
         let extensions = self.get_extensions(&info.user).await;
 
@@ -218,19 +260,23 @@ where
             caller.insert(UnboundedCredential);
         }
 
+        if let Some(issuer) = issuer {
+            caller.insert(CredentialIssuer(issuer));
+        }
+
         tracing::info!(?caller.principal, "Resolved caller");
         tracing::debug!(?caller.permissions, "Caller permissions");
 
         Ok(caller)
     }
 
-    #[instrument(name = "UserContext::get_base_permissions", skip_all, fields(caller = ?caller.principal))]
-    async fn get_base_permissions<U>(
+    #[instrument(name = "UserContext::get_credential", skip_all, fields(caller = ?caller.principal))]
+    async fn get_credential<U>(
         &self,
         caller: &Caller<T>,
         verifier: &U,
         auth: &UserToken,
-    ) -> Result<(TypedUuid<UserId>, BasePermissions<T>), UserContextError>
+    ) -> Result<Credential<T>, UserContextError>
     where
         U: Verify,
     {
@@ -272,12 +318,14 @@ where
                             Err(UserContextError::FailedToAuthenticate)
                         } else {
                             tracing::debug!("Verified caller key");
-                            Ok((
-                                key.user_id,
-                                key.permission_boundary
+                            Ok(Credential {
+                                user_id: key.user_id,
+                                permissions: key
+                                    .permission_boundary
                                     .map(BasePermissions::Restricted)
                                     .unwrap_or(BasePermissions::Full),
-                            ))
+                                issuer: key.issuer,
+                            })
                         }
                     } else {
                         tracing::debug!("Failed to find matching key");
@@ -302,7 +350,12 @@ where
                     .filter(|token| token.user_id == jwt.claims.sub)
                     .ok_or(UserContextError::InvalidToken)?;
 
-                Ok((token.user_id, permissions))
+                // A session is issued to its user when the user signs in.
+                Ok(Credential {
+                    user_id: token.user_id,
+                    permissions,
+                    issuer: Some(Principal::User(token.user_id)),
+                })
             }
         }
     }
@@ -628,12 +681,11 @@ where
     pub async fn create_api_user_token(
         &self,
         caller: &Caller<T>,
-        token: NewApiKey<T>,
-        api_user_id: &TypedUuid<UserId>,
+        request: ApiKeyRequest<T>,
     ) -> ResourceResult<ApiKey<T>, UserContextError> {
-        let can_create = caller.can(&VPermission::CreateApiKey(*api_user_id).into());
+        let can_create = caller.can(&VPermission::CreateApiKey(request.user_id).into());
 
-        let authorized = match &token.permission_boundary {
+        let authorized = match &request.permission_boundary {
             // If we are issuing a new key with a boundary, then any caller
             // that can cover the permissions in that boundary as well as the
             // CreateApiKey(_) requirement is authorized
@@ -645,13 +697,31 @@ where
             // session is unbound.
             None => {
                 can_create
-                    && caller.is(api_user_id)
+                    && caller.is(&request.user_id)
+                    && caller.holds_owner_issued_credential()
                     && caller.get::<UnboundedCredential>().is_some()
             }
         };
 
+        // The new key records the issuer of the credential that created it
+        // rather than the principal of the caller. This ensures that a caller
+        // can not construct a key with a different issuer via a chain of
+        // key creations.
+        let issuer = caller.get::<CredentialIssuer>().map(|issuer| issuer.0);
+
         if authorized {
-            Ok(ApiKeyStore::upsert(&*self.storage, token).await?)
+            Ok(ApiKeyStore::upsert(
+                &*self.storage,
+                NewApiKey {
+                    id: request.id,
+                    user_id: request.user_id,
+                    key_signature: request.key_signature,
+                    permission_boundary: request.permission_boundary,
+                    expires_at: request.expires_at,
+                    issuer,
+                },
+            )
+            .await?)
         } else {
             resource_restricted()
         }
@@ -840,24 +910,25 @@ mod tests {
     //!
     //! - Every explicit boundary must contain only permissions the caller can
     //!   grant, regardless of who the token is for.
-    //! - A boundary-less key (which resolves to `BasePermissions::Full` at
-    //!   authentication) may only be created for oneself, through a credential
-    //!   that also has no boundary.
+    //! - A boundary-less key (which holds every permission of its user) may
+    //!   only be created for oneself, through a credential that has no
+    //!   boundary and that the user issued.
     //! - `CreateApiKey` authority for the target is always required.
+    //! - A new key records the issuer of the credential that created it.
 
     use std::{collections::HashMap, sync::Arc};
 
     use chrono::{TimeDelta, Utc};
     use newtype_uuid::TypedUuid;
     use v_model::{
-        ApiKey, NewApiKey, UserId,
+        ApiKey, UserId,
         permissions::{Caller, Permissions, Principal},
         storage::MockApiKeyStore,
     };
 
     use crate::{context::test_mocks::MockStorage, permissions::VPermission};
 
-    use super::{UnboundedCredential, UserContext};
+    use super::{ApiKeyRequest, CredentialIssuer, UnboundedCredential, UserContext};
 
     /// Build a `UserContext` whose token store echoes back whatever key is
     /// upserted, so tests can observe the persisted `permission_boundary`.
@@ -870,6 +941,7 @@ mod tests {
                 key_signature: key.key_signature,
                 permission_boundary: key.permission_boundary,
                 expires_at: key.expires_at,
+                issuer: key.issuer,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 deleted_at: None,
@@ -882,19 +954,22 @@ mod tests {
         UserContext::new(Arc::new(storage))
     }
 
+    /// Build a caller whose bounded credential was issued by the caller itself.
     fn make_caller(id: TypedUuid<UserId>, permissions: Vec<VPermission>) -> Caller<VPermission> {
-        Caller {
+        let mut caller = Caller {
             principal: Principal::User(id),
             permissions: permissions.into(),
             extensions: HashMap::default(),
-        }
+        };
+        caller.insert(CredentialIssuer(Principal::User(id)));
+        caller
     }
 
     fn make_key(
         user_id: TypedUuid<UserId>,
         permission_boundary: Option<Permissions<VPermission>>,
-    ) -> NewApiKey<VPermission> {
-        NewApiKey {
+    ) -> ApiKeyRequest<VPermission> {
+        ApiKeyRequest {
             id: TypedUuid::new_v4(),
             user_id,
             key_signature: "key-signature".to_string(),
@@ -920,9 +995,7 @@ mod tests {
         let mut token = make_key(target_id, None);
         token.expires_at = Utc::now() + TimeDelta::try_days(3650).unwrap();
 
-        let result = ctx
-            .create_api_user_token(&attacker, token, &target_id)
-            .await;
+        let result = ctx.create_api_user_token(&attacker, token).await;
 
         assert!(
             result.is_err(),
@@ -945,9 +1018,7 @@ mod tests {
         );
         let token = make_key(target_id, Some(vec![VPermission::ManageApiUsersAll].into()));
 
-        let result = ctx
-            .create_api_user_token(&attacker, token, &target_id)
-            .await;
+        let result = ctx.create_api_user_token(&attacker, token).await;
 
         assert!(
             result.is_err(),
@@ -966,7 +1037,7 @@ mod tests {
         let caller = make_caller(self_id, vec![VPermission::CreateApiKey(self_id)]);
         let token = make_key(self_id, Some(vec![VPermission::ManageApiUsersAll].into()));
 
-        let result = ctx.create_api_user_token(&caller, token, &self_id).await;
+        let result = ctx.create_api_user_token(&caller, token).await;
 
         assert!(
             result.is_err(),
@@ -986,7 +1057,7 @@ mod tests {
         let caller = make_caller(self_id, vec![]);
         let token = make_key(self_id, None);
 
-        let result = ctx.create_api_user_token(&caller, token, &self_id).await;
+        let result = ctx.create_api_user_token(&caller, token).await;
 
         assert!(
             result.is_err(),
@@ -994,8 +1065,8 @@ mod tests {
         );
     }
 
-    /// A user may mint an unbounded (`BasePermissions::Full`) token for
-    /// themselves through a credential that has no boundary.
+    /// A user may mint an unbounded token for themselves through an unbounded
+    /// credential that they issued. The key records the user as its issuer.
     #[tokio::test]
     async fn boundaryless_self_token_is_allowed() {
         let ctx = user_context_with_token_store();
@@ -1006,7 +1077,7 @@ mod tests {
         let token = make_key(self_id, None);
 
         let key = ctx
-            .create_api_user_token(&caller, token, &self_id)
+            .create_api_user_token(&caller, token)
             .await
             .expect("a user should be able to create a boundary-less token for themselves");
 
@@ -1014,6 +1085,7 @@ mod tests {
             key.permission_boundary, None,
             "self-service token should be persisted boundary-less",
         );
+        assert_eq!(key.issuer, Some(Principal::User(self_id)));
     }
 
     /// A bounded credential must not mint an unbounded token, even for its own
@@ -1034,7 +1106,7 @@ mod tests {
             ],
         );
         let result = ctx
-            .create_api_user_token(&bounded, make_key(self_id, None), &self_id)
+            .create_api_user_token(&bounded, make_key(self_id, None))
             .await;
 
         assert!(
@@ -1062,7 +1134,7 @@ mod tests {
         let token = make_key(target_id, Some(boundary.clone()));
 
         let key = ctx
-            .create_api_user_token(&caller, token, &target_id)
+            .create_api_user_token(&caller, token)
             .await
             .expect("a bounded, grantable token for another user should be allowed");
 
@@ -1071,5 +1143,78 @@ mod tests {
             Some(boundary),
             "the persisted boundary should match the requested, grantable boundary",
         );
+        assert_eq!(key.issuer, Some(caller.principal));
+    }
+
+    /// An unbounded credential of a user that another principal issued must
+    /// not mint an unbounded token for that user.
+    #[tokio::test]
+    async fn boundaryless_self_token_from_credential_issued_by_another_is_rejected() {
+        let ctx = user_context_with_token_store();
+        let self_id = TypedUuid::new_v4();
+
+        let mut delegated = make_caller(self_id, vec![VPermission::CreateApiKey(self_id)]);
+        delegated.insert(UnboundedCredential);
+        delegated.insert(CredentialIssuer(Principal::User(TypedUuid::new_v4())));
+
+        let result = ctx
+            .create_api_user_token(&delegated, make_key(self_id, None))
+            .await;
+
+        assert!(
+            result.is_err(),
+            "a delegated credential minted an unbounded key; persisted key = {:?}",
+            result,
+        );
+    }
+
+    /// An unbounded credential with no recorded issuer must not mint an
+    /// unbounded token.
+    #[tokio::test]
+    async fn boundaryless_self_token_from_credential_without_issuer_is_rejected() {
+        let ctx = user_context_with_token_store();
+        let self_id = TypedUuid::new_v4();
+
+        let mut legacy = Caller {
+            principal: Principal::User(self_id),
+            permissions: vec![VPermission::CreateApiKey(self_id)].into(),
+            extensions: HashMap::default(),
+        };
+        legacy.insert(UnboundedCredential);
+
+        let result = ctx
+            .create_api_user_token(&legacy, make_key(self_id, None))
+            .await;
+
+        assert!(
+            result.is_err(),
+            "a credential without an issuer minted an unbounded key; persisted key = {:?}",
+            result,
+        );
+    }
+
+    /// A key created through a credential that another principal issued
+    /// records that principal as its issuer rather than the key's user.
+    #[tokio::test]
+    async fn key_created_through_delegated_credential_records_the_delegate() {
+        let ctx = user_context_with_token_store();
+        let self_id = TypedUuid::new_v4();
+        let delegate = Principal::User(TypedUuid::new_v4());
+
+        let mut delegated = make_caller(
+            self_id,
+            vec![
+                VPermission::CreateApiKey(self_id),
+                VPermission::GetApiUser(self_id),
+            ],
+        );
+        delegated.insert(CredentialIssuer(delegate));
+        let boundary: Permissions<VPermission> = vec![VPermission::GetApiUser(self_id)].into();
+        let key = ctx
+            .create_api_user_token(&delegated, make_key(self_id, Some(boundary)))
+            .await
+            .expect("a delegated credential should be able to create a grantable bounded key");
+
+        assert_eq!(key.issuer, Some(delegate));
     }
 }

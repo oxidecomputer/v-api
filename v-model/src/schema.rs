@@ -10,6 +10,10 @@ pub mod sql_types {
     #[derive(diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mlink_attempt_state"))]
     pub struct MlinkAttemptState;
+
+    #[derive(diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "principal_kind"))]
+    pub struct PrincipalKind;
 }
 
 diesel::table! {
@@ -25,6 +29,9 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PrincipalKind;
+
     api_key (id) {
         id -> Uuid,
         api_user_id -> Uuid,
@@ -34,6 +41,8 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         deleted_at -> Nullable<Timestamptz>,
+        issuer_id -> Nullable<Uuid>,
+        issuer_kind -> Nullable<PrincipalKind>,
     }
 }
 

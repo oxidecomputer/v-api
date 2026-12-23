@@ -18,8 +18,8 @@ use crate::{
         oauth_client, oauth_client_assertion, oauth_client_key, oauth_client_redirect_uri,
         oauth_client_secret, service_account, service_account_token,
     },
-    schema_ext::MapperSource,
     schema_ext::{LoginAttemptState, MagicLinkAttemptState},
+    schema_ext::{MapperSource, PrincipalKind},
 };
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]
@@ -34,6 +34,8 @@ pub struct ApiKeyModel<T> {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
+    pub issuer_id: Option<Uuid>,
+    pub issuer_kind: Option<PrincipalKind>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Queryable, Insertable)]

@@ -37,7 +37,7 @@ impl<T> Permission for T where
 pub type ArcMap = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
 /// Who a caller is acting as
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum Principal {
     /// A person, signed in through a login provider or acting through one of their API keys
     User(TypedUuid<UserId>),

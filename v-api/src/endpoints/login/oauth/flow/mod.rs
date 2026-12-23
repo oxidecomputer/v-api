@@ -14,7 +14,10 @@ use oauth2::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use tracing::instrument;
-use v_model::{LoginAttempt, permissions::PermissionStorage};
+use v_model::{
+    LoginAttempt,
+    permissions::{PermissionStorage, Principal},
+};
 
 use super::OAuthProvider;
 use crate::{
@@ -168,7 +171,11 @@ where
         // permission check, not just directly-assigned user permissions.
         let caller = ctx
             .user
-            .resolve_caller(api_user_info, crate::context::BasePermissions::Full)
+            .resolve_caller(
+                api_user_info,
+                crate::context::BasePermissions::Full,
+                Some(Principal::User(api_user_info.user.id)),
+            )
             .await
             .map_err(|err| {
                 HttpError::for_internal_error(format!(

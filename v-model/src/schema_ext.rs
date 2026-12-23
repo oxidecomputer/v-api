@@ -17,7 +17,9 @@ use std::{
     io::Write,
 };
 
-use crate::schema::sql_types::{AttemptState, MlinkAttemptState};
+use crate::schema::sql_types::{
+    AttemptState, MlinkAttemptState, PrincipalKind as PrincipalKindSql,
+};
 
 macro_rules! sql_conversion {
     (
@@ -89,6 +91,23 @@ impl Display for LoginAttemptState {
             LoginAttemptState::RemoteAuthenticated => write!(f, "remote_authenticated"),
         }
     }
+}
+
+/// The kind of principal that issued a credential
+#[derive(
+    Debug, PartialEq, Eq, Clone, Copy, FromSqlRow, AsExpression, Serialize, Deserialize, JsonSchema,
+)]
+#[diesel(sql_type = PrincipalKindSql)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    User,
+    ServiceAccount,
+}
+
+sql_conversion! {
+    PrincipalKindSql => PrincipalKind,
+    User => b"user",
+    ServiceAccount => b"service_account",
 }
 
 // #[derive(Debug, PartialEq, Clone, FromSqlRow, AsExpression, Serialize, Deserialize, JsonSchema)]

@@ -17,7 +17,7 @@ use tap::TapFallible;
 use tracing::instrument;
 use uuid::Uuid;
 use v_model::{
-    AccessGroupId, ApiKeyId, ApiUser, ApiUserContactEmail, ApiUserProvider, NewApiKey, UserId,
+    AccessGroupId, ApiKeyId, ApiUser, ApiUserContactEmail, ApiUserProvider, UserId,
     permissions::{Caller, Permission, PermissionStorage, Permissions},
     storage::{ApiUserFilter, ApiUserProviderFilter, ListPagination},
 };
@@ -25,7 +25,7 @@ use v_model::{
 use crate::{
     VContext,
     authn::key::{KEY_SECRET_LEN, NONCE_SECRET_LEN, RawKey},
-    context::{ApiContext, VContextWithCaller},
+    context::{ApiContext, ApiKeyRequest, VContextWithCaller},
     error::ApiError,
     permissions::{VAppPermission, VAppPermissionResponse},
     secrets::OpenApiSecretString,
@@ -346,14 +346,13 @@ where
         .user
         .create_api_user_token(
             &caller,
-            NewApiKey {
+            ApiKeyRequest {
                 id: key_id,
-                user_id: path.user_id,
+                user_id: info.user.id,
                 key_signature: key.signature().to_string(),
                 permission_boundary: into_permissions(body.permission_boundary),
                 expires_at: body.expires_at,
             },
-            &info.user.id,
         )
         .await?;
 
@@ -778,7 +777,7 @@ mod tests {
     use crate::{
         context::{
             test_mocks::{MockStorage, mock_context},
-            user::UnboundedCredential,
+            user::{CredentialIssuer, UnboundedCredential},
         },
         endpoints::api_user::{
             ApiKeyCreateParams, ApiUserEmailUpdateParams, ApiUserPath, ApiUserPermissionParams,
@@ -1010,6 +1009,7 @@ mod tests {
                     key_signature: key.key_signature,
                     permission_boundary: key.permission_boundary,
                     expires_at: key.expires_at,
+                    issuer: key.issuer,
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
                     deleted_at: None,
@@ -1098,6 +1098,7 @@ mod tests {
             extensions: HashMap::default(),
         };
         success_permissions.insert(UnboundedCredential);
+        success_permissions.insert(CredentialIssuer(success_permissions.principal));
 
         let resp = create_api_user_token_inner(
             &ctx,
@@ -1149,6 +1150,7 @@ mod tests {
             key_signature: "encrypted_key".to_string(),
             permission_boundary: None,
             expires_at: Utc::now() + TimeDelta::try_seconds(5 * 60).unwrap(),
+            issuer: Some(Principal::User(api_user_id)),
             created_at: Utc::now(),
             updated_at: Utc::now(),
             deleted_at: None,
@@ -1300,6 +1302,7 @@ mod tests {
             key_signature: "encrypted_key".to_string(),
             permission_boundary: None,
             expires_at: Utc::now() + TimeDelta::try_seconds(5 * 60).unwrap(),
+            issuer: Some(Principal::User(api_user_id)),
             created_at: Utc::now(),
             updated_at: Utc::now(),
             deleted_at: None,
