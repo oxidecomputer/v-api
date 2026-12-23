@@ -9,6 +9,7 @@ use std::fmt::Display;
 pub mod cmd;
 pub mod err;
 pub mod printer;
+pub mod store;
 
 use crate::cmd::auth::{login::CliMagicLinkAdapter, oauth::CliOAuthAdapter};
 pub use cmd::config::VCliConfig;

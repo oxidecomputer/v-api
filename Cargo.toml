@@ -29,6 +29,7 @@ cookie = { version = "0.18.2" }
 crc32c = "0.6.9"
 diesel = { version = "2.4.1", features = ["postgres"] }
 diesel_migrations = { version = "2.4" }
+dirs = "6.0.0"
 dropshot = "0.18"
 email_address = { version = "0.2.10", default-features = false }
 futures = "0.3.34"
