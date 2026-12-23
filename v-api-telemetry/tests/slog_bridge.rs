@@ -79,7 +79,8 @@ async fn test_every_request_reports_completion() {
         })
         .start()
         .expect("Failed to start the server");
-    let base = format!("http://{}", server.local_addr());
+    let local_addr = server.local_addr();
+    let base = format!("http://{local_addr}");
     let client = reqwest::Client::new();
 
     let success = client
@@ -119,6 +120,8 @@ async fn test_every_request_reports_completion() {
     assert!(completions[0].contains(&format!("request_id=\"{request_id}\"")));
     assert!(completions[0].contains("http.response.status_code=200"));
     assert!(completions[0].contains("latency_us="));
+    assert!(completions[0].contains("remote_addr=\"127.0.0.1:"));
+    assert!(completions[0].contains(&format!("local_addr=\"{local_addr}\"")));
     assert!(completions[1].contains("http.response.status_code=400"));
     assert!(completions[1].contains("error_message_internal="));
     assert!(completions[1].contains("uri=\"/greet\""));

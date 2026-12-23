@@ -81,7 +81,8 @@ async fn test_endpoint_spans_join_the_remote_trace() {
         })
         .start()
         .expect("Failed to start the server");
-    let base = format!("http://{}", server.local_addr());
+    let local_addr = server.local_addr();
+    let base = format!("http://{local_addr}");
     let client = reqwest::Client::new();
 
     let request_id = client
@@ -113,6 +114,19 @@ async fn test_endpoint_spans_join_the_remote_trace() {
         Some(200i64.into())
     );
     assert!(matches!(span.status, Status::Unset));
+    assert_eq!(attribute(&span, "client.address"), Some("127.0.0.1".into()));
+    assert!(matches!(
+        attribute(&span, "client.port"),
+        Some(Value::I64(port)) if port > 0
+    ));
+    assert_eq!(
+        attribute(&span, "network.local.address"),
+        Some(local_addr.ip().to_string().into())
+    );
+    assert_eq!(
+        attribute(&span, "network.local.port"),
+        Some(i64::from(local_addr.port()).into())
+    );
 
     let span = exported_span(&exporter, "GET /failed");
     assert_ne!(span.span_context.trace_id().to_string(), TRACE_ID);

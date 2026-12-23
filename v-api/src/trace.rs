@@ -36,6 +36,8 @@ impl RequestTrace {
         C: ServerContext,
     {
         let method = rqctx.request.method();
+        let remote = rqctx.request.remote_addr();
+        let local = rqctx.server.local_addr;
         let span = tracing::info_span!(
             "request",
             otel.name = %format_args!("{method} {route}"),
@@ -45,6 +47,10 @@ impl RequestTrace {
             http.route = route,
             http.response.status_code = Empty,
             url.path = rqctx.request.uri().path(),
+            client.address = %remote.ip(),
+            client.port = i64::from(remote.port()),
+            network.local.address = %local.ip(),
+            network.local.port = i64::from(local.port()),
             request_id = %rqctx.request_id,
             operation_id = %rqctx.endpoint.operation_id,
         );
